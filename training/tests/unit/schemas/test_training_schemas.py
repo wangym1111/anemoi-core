@@ -117,6 +117,23 @@ def test_haar_wavelet_loss_schema_valid() -> None:
     assert schema.odd_size_mode == "pad"
 
 
+def test_haar_wavelet_loss_schema_accepts_amse_options() -> None:
+    schema = HaarWaveletLossSchema(
+        _target_="anemoi.training.losses.HaarWaveletLoss",
+        x_dim=300,
+        y_dim=300,
+        num_scales=4,
+        loss="amse",
+        amse_window=32,
+        odd_size_mode="replicate",
+        scaler_application="post_transform",
+        scalers=["node_weights"],
+    )
+
+    assert schema.loss == "amse"
+    assert schema.amse_window == 32
+
+
 def test_haar_wavelet_loss_schema_rejects_invalid_mode() -> None:
     with pytest.raises(ValidationError):
         HaarWaveletLossSchema(

@@ -345,12 +345,18 @@ class HaarWaveletLossSchema(BaseLossSchema):
     "Wavelet coefficient loss normalization."
     coefficient_normalization: Literal["orthonormal", "average"] = "orthonormal"
     "Haar coefficient normalization."
-    odd_size_mode: Literal["error", "trim", "pad"] = "pad"
+    odd_size_mode: Literal["error", "trim", "pad", "replicate"] = "pad"
     "How odd spatial dimensions are handled at each decomposition level."
-    loss: Literal["mse", "huber"] = "mse"
-    "Pointwise loss applied to wavelet residual coefficients."
+    loss: Literal["mse", "huber", "amse"] = "mse"
+    "Loss applied to wavelet coefficients: pointwise 'mse'/'huber' or band-energy 'amse'."
     delta: float = Field(default=1.0, gt=0.0)
     "Huber threshold when loss is 'huber'."
+    scaler_application: Literal["pre_transform", "post_transform"] = "pre_transform"
+    "Apply scalers as sqrt-weights before the transform or as pooled weights on the coefficients."
+    amse_window: PositiveInt | None = None
+    "AMSE pooling window in original grid points; None pools over the whole domain."
+    eps: float = Field(default=1e-12, gt=0.0)
+    "Numerical floor for the AMSE amplitude and coherence terms."
 
 
 class GraphLossMatrixSchema(BaseModel):

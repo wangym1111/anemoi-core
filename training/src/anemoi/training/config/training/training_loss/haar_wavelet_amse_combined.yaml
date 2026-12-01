@@ -1,0 +1,27 @@
+# Grid-space MSE plus a Haar wavelet AMSE term that penalises missing
+# small-scale energy (wavelet analogue of Subich et al. 2025 AMSE).
+# Start with a small AMSE weight (0.05-0.2) and increase if spectra stay too smooth.
+datasets:
+  data:
+    _target_: anemoi.training.losses.combined.CombinedLoss
+    ignore_nans: False
+    loss_weights: [1.0, 0.1]
+    losses:
+      - _target_: anemoi.training.losses.MSELoss
+        scalers: ['pressure_level', 'general_variable', 'nan_mask_weights', 'node_weights', 'time_steps']
+        ignore_nans: False
+      - _target_: anemoi.training.losses.HaarWaveletLoss
+        # Set these to the regular grid shape matching the flattened grid dimension.
+        x_dim: 300
+        y_dim: 300
+        num_scales: 4
+        level_weights: [1.0, 1.0, 1.0, 1.0]
+        lowpass_weight: 0.0  # large scales are already constrained by the MSE term
+        loss: amse
+        # pool band energies over ~32x32 grid-point windows so the amplitude
+        # term is local (null = whole domain)
+        amse_window: 32
+        odd_size_mode: replicate
+        scaler_application: post_transform
+        scalers: ['pressure_level', 'general_variable', 'nan_mask_weights', 'node_weights', 'time_steps']
+        ignore_nans: False

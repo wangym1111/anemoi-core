@@ -1,4 +1,6 @@
 # loss function for regular-grid 2-D Haar multiscale training
+# NOTE: with loss=mse, normalization=none and all weights equal to 1 this is
+# exactly the spatial MSE (Parseval). Scale emphasis comes only from the weights.
 datasets:
   data:
     _target_: anemoi.training.losses.HaarWaveletLoss
@@ -6,6 +8,7 @@ datasets:
     x_dim: 720
     y_dim: 361
     num_scales: 4
+    # level 1 = finest detail band; upweight it to emphasise small scales
     level_weights: [1.0, 1.0, 1.0, 1.0]
     lowpass_weight: 1.0
     subband_weights:
@@ -13,11 +16,15 @@ datasets:
       hl: 1.0
       hh: 1.0
       ll: 1.0
-    # "none" preserves Anemoi scaler/reduction semantics. Use "band" or "scale"
-    # to average wavelet coefficients within each subband or detail scale.
+    # "none" preserves Anemoi scaler/reduction semantics. "band"/"scale" rescale each
+    # band to its mean energy per coefficient, which emphasises LARGE scales.
     normalization: none
     coefficient_normalization: orthonormal
-    odd_size_mode: pad
+    # "replicate" avoids the artificial edge that zero padding ("pad") creates.
+    odd_size_mode: replicate
+    # mse | huber | amse (amse also penalises missing small-scale energy)
     loss: mse
+    # post_transform is required for a meaningful Huber delta.
+    scaler_application: pre_transform
     scalers: ['pressure_level', 'general_variable', 'nan_mask_weights', 'node_weights', 'time_steps']
     ignore_nans: False

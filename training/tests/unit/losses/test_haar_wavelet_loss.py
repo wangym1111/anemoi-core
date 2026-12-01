@@ -164,3 +164,98 @@ def test_haar_wavelet_loss_instantiates_from_loss_config() -> None:
 
     assert isinstance(loss, HaarWaveletLoss)
     assert loss.supports_sharding is False
+
+
+def test_haar_wavelet_loss_post_transform_matches_mse_for_uniform_weights() -> None:
+    pred = torch.randn(2, 1, 1, 64, 3, dtype=torch.float64)
+    target = torch.randn(2, 1, 1, 64, 3, dtype=torch.float64)
+    grid_weights = torch.full((64,), 1.0 / 64, dtype=torch.float64)
+
+    wavelet = HaarWaveletLoss(x_dim=8, y_dim=8, num_scales=3, scaler_application="post_transform")
+    wavelet.add_scaler(TensorDim.GRID, grid_weights, name="grid")
+    mse = MSELoss()
+    mse.add_scaler(TensorDim.GRID, grid_weights, name="grid")
+
+    torch.testing.assert_close(wavelet(pred, target, squash=False), mse(pred, target, squash=False))
+
+
+def test_haar_wavelet_huber_is_active_only_with_post_transform_scalers() -> None:
+    """With unit-sum node weights, pre-transform scaling shrinks coefficients below delta."""
+    torch.manual_seed(0)
+    pred = 3.0 * torch.randn(1, 1, 1, 256, 1, dtype=torch.float64)
+    target = torch.zeros_like(pred)
+    grid_weights = torch.full((256,), 1.0 / 256, dtype=torch.float64)
+
+    def build(application: str, loss: str) -> HaarWaveletLoss:
+        out = HaarWaveletLoss(x_dim=16, y_dim=16, num_scales=2, loss=loss, scaler_application=application)
+        out.add_scaler(TensorDim.GRID, grid_weights, name="grid")
+        return out
+
+    pre_mse = build("pre_transform", "mse")(pred, target)
+    pre_huber = build("pre_transform", "huber")(pred, target)
+    post_huber = build("post_transform", "huber")(pred, target)
+
+    torch.testing.assert_close(pre_huber, 0.5 * pre_mse)
+    assert post_huber < 0.5 * pre_mse
+
+
+def test_haar_wavelet_amse_is_zero_for_perfect_prediction() -> None:
+    target = torch.randn(2, 1, 1, 64, 2, dtype=torch.float64)
+    loss = HaarWaveletLoss(x_dim=8, y_dim=8, num_scales=2, loss="amse")
+
+    assert loss(target.clone(), target) < 1e-10
+
+
+def test_haar_wavelet_amse_penalises_smoothing_more_than_mse() -> None:
+    """MSE prefers a zero (fully smoothed) detail field over an energy-matched decorrelated one; AMSE does not."""
+    torch.manual_seed(0)
+    target = torch.randn(1, 1, 1, 256, 1, dtype=torch.float64)
+    smoothed = torch.zeros_like(target)
+    decorrelated = torch.randn_like(target)
+    decorrelated = decorrelated - target * (decorrelated * target).sum() / (target * target).sum()
+    decorrelated = decorrelated * target.norm() / decorrelated.norm()
+
+    def build(loss: str) -> HaarWaveletLoss:
+        # finest level only, global window
+        return HaarWaveletLoss(x_dim=16, y_dim=16, num_scales=1, loss=loss, include_lowpass=False)
+
+    mse, amse = build("mse"), build("amse")
+    assert mse(smoothed, target) < mse(decorrelated, target)
+    assert amse(smoothed, target) > amse(decorrelated, target)
+
+
+def test_haar_wavelet_amse_window_backpropagates() -> None:
+    pred = torch.randn(2, 1, 2, 300, 3, requires_grad=True)
+    target = torch.randn(2, 1, 2, 300, 3)
+    loss = HaarWaveletLoss(
+        x_dim=20,
+        y_dim=15,
+        num_scales=3,
+        loss="amse",
+        amse_window=8,
+        odd_size_mode="replicate",
+        scaler_application="post_transform",
+    )
+    loss.add_scaler(TensorDim.GRID, torch.full((300,), 1.0 / 300), name="grid")
+
+    out = loss(pred, target)
+    out.backward()
+
+    assert torch.isfinite(out)
+    assert torch.isfinite(pred.grad).all()
+    assert loss(pred, target, squash=False).shape == (3,)
+    assert set(loss.last_band_losses) == {f"level{lvl}_{band}" for lvl in (1, 2, 3) for band in ("lh", "hl", "hh")} | {
+        "lowpass_ll",
+    }
+
+
+def test_haar_wavelet_replicate_padding_creates_no_artificial_edge() -> None:
+    pred = torch.ones(1, 1, 1, 15, 1)
+    target = torch.zeros_like(pred)
+
+    def detail_loss(mode: str) -> torch.Tensor:
+        loss = HaarWaveletLoss(x_dim=5, y_dim=3, num_scales=2, odd_size_mode=mode, include_lowpass=False)
+        return loss(pred, target)
+
+    assert detail_loss("pad") > 0
+    torch.testing.assert_close(detail_loss("replicate"), torch.tensor(0.0))
