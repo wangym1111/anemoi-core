@@ -18,6 +18,14 @@ from pydantic import model_validator
 from anemoi.utils.schemas import BaseModel
 
 
+class NoResidualSchema(BaseModel):
+    """Schema for disabling the residual connection."""
+
+    target_: Literal["anemoi.models.layers.residual.NoResidual"] = Field(..., alias="_target_")
+    # Hydra merges `step` from the default SkipConnection config when _target_ is overridden; ignore it.
+    step: int = Field(-1, exclude=True)
+
+
 class SkipConnectionSchema(BaseModel):
     """Schema for skip connection residuals."""
 
@@ -143,7 +151,8 @@ class SpectralOrnsteinConnectionSchema(BaseModel):
 
 
 ResidualConnectionSchema = Annotated[
-    SkipConnectionSchema
+    NoResidualSchema
+    | SkipConnectionSchema
     | TruncatedConnectionSchema
     | ScalarOrnsteinConnectionSchema
     | SpectralOrnsteinConnectionSchema,

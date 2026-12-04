@@ -25,10 +25,14 @@ from anemoi.models.distributed.shapes import ShardSizes
 from anemoi.models.distributed.shapes import get_shard_sizes
 from anemoi.models.layers.graph_provider import create_graph_provider
 from anemoi.models.layers.processor import NoOpProcessor
+from anemoi.models.layers.residual import NoResidual
 from anemoi.models.models import BaseGraphModel
 from anemoi.utils.config import DotDict
 
 LOGGER = logging.getLogger(__name__)
+
+# Decoder target features that carry the input values to the decoder outside the latent state.
+INPUT_LEAKING_TARGET_FEATURES = {"encoded_data", "prognostics"}
 
 
 class AnemoiModelEncProcDec(BaseGraphModel):
@@ -334,24 +338,181 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         dict[str, Tensor]
             Output of the model, with the same shape as the input (sharded if input is sharded).
         """
-        dataset_names = list(x.keys())
+        batch_size, ensemble_size, in_out_sharded = self._validate_batch(x, grid_shard_sizes, model_comm_group)
 
-        # Extract and validate batch & ensemble sizes across datasets
+        x_latent, shard_sizes_hidden, x_data_latent_dict, x_skip_dict = self._encode(
+            x,
+            batch_size=batch_size,
+            grid_shard_sizes=grid_shard_sizes,
+            model_comm_group=model_comm_group,
+        )
+
+        return self._decode(
+            x_latent,
+            x,
+            x_data_latent_dict=x_data_latent_dict,
+            x_skip_dict=x_skip_dict,
+            batch_size=batch_size,
+            ensemble_size=ensemble_size,
+            shard_sizes_hidden=shard_sizes_hidden,
+            in_out_sharded=in_out_sharded,
+            grid_shard_sizes=grid_shard_sizes,
+            model_comm_group=model_comm_group,
+        )
+
+    def encode_latent(
+        self,
+        x: dict[str, Tensor],
+        *,
+        model_comm_group: Optional[ProcessGroup] = None,
+        grid_shard_sizes: DatasetShardSizes | None = None,
+        **kwargs,
+    ) -> dict[str, Tensor | str]:
+        """Encode model-space inputs into the hidden latent state.
+
+        Runs the encoders, latent aggregator and processor, i.e. everything the
+        decoder sees. Only valid for models trained as autoencoders, where the
+        decoder output depends on the input through the latent state alone.
+
+        Parameters
+        ----------
+        x : dict[str, Tensor]
+            Inputs of shape ``batch x time x ensemble x grid x variables``, already
+            in model space (after Anemoi preprocessors).
+
+        Returns
+        -------
+        dict[str, Tensor | str]
+            ``z`` with shape ``batch x hidden_grid x channels`` and ``hidden_nodes_name``.
+        """
+        self._assert_latent_is_bottleneck()
+        batch_size, _, _ = self._validate_batch(x, grid_shard_sizes, model_comm_group)
+
+        x_latent, _, _, _ = self._encode(
+            x,
+            batch_size=batch_size,
+            grid_shard_sizes=grid_shard_sizes,
+            model_comm_group=model_comm_group,
+        )
+
+        z = einops.rearrange(x_latent, "(batch grid) channels -> batch grid channels", batch=batch_size)
+        return {"z": z, "hidden_nodes_name": self._graph_name_hidden}
+
+    def decode_latent(
+        self,
+        latent: dict[str, Tensor] | Tensor,
+        template: dict[str, Tensor],
+        *,
+        model_comm_group: Optional[ProcessGroup] = None,
+        grid_shard_sizes: DatasetShardSizes | None = None,
+        **kwargs,
+    ) -> dict[str, Tensor]:
+        """Decode a hidden latent state back into model-space outputs.
+
+        Parameters
+        ----------
+        latent : dict[str, Tensor] or Tensor
+            Output of :meth:`encode_latent`, or its ``z`` tensor of shape
+            ``batch x hidden_grid x channels``.
+        template : dict[str, Tensor]
+            Tensors of shape ``batch x time x ensemble x grid x variables`` in model
+            space. They supply batch size, ensemble size, dtype and any decoder
+            target features (coordinates, forcings); their prognostic values are not used.
+
+        Returns
+        -------
+        dict[str, Tensor]
+            Decoded outputs of shape ``batch x time x ensemble x grid x variables``.
+        """
+        self._assert_latent_is_bottleneck()
+        batch_size, ensemble_size, in_out_sharded = self._validate_batch(
+            template, grid_shard_sizes, model_comm_group
+        )
+
+        z = latent["z"] if isinstance(latent, dict) else latent
+        if z.ndim != 3:
+            msg = f"Expected latent tensor with shape batch x hidden_grid x channels, got {tuple(z.shape)}."
+            raise ValueError(msg)
+        x_latent = einops.rearrange(z, "batch grid channels -> (batch grid) channels")
+        shard_sizes_hidden = get_shard_sizes(x_latent, 0, model_comm_group)
+
+        return self._decode(
+            x_latent,
+            template,
+            x_data_latent_dict={},
+            x_skip_dict={},
+            batch_size=batch_size,
+            ensemble_size=ensemble_size,
+            shard_sizes_hidden=shard_sizes_hidden,
+            in_out_sharded=in_out_sharded,
+            grid_shard_sizes=grid_shard_sizes,
+            model_comm_group=model_comm_group,
+        )
+
+    def _assert_latent_is_bottleneck(self) -> None:
+        """Raise unless the decoder output depends on the input only through the latent state."""
+        if type(self).forward is not AnemoiModelEncProcDec.forward:
+            msg = f"{type(self).__name__} overrides forward() and does not support encode_latent()/decode_latent()."
+            raise NotImplementedError(msg)
+
+        for dataset_name, residual in self.residual.items():
+            if not isinstance(residual, NoResidual):
+                msg = (
+                    f"Dataset '{dataset_name}' uses the residual connection {type(residual).__name__}, which adds the "
+                    "input to the decoder output, so the latent state alone cannot reconstruct the field. "
+                    "Train the autoencoder with model.residual set to anemoi.models.layers.residual.NoResidual."
+                )
+                raise ValueError(msg)
+
+        for decoder_name, target_input in self.decoders_target_input.items():
+            feature_names = [feature.name for feature in target_input.features]
+            leaking = [name for name in feature_names if name in INPUT_LEAKING_TARGET_FEATURES]
+            if leaking:
+                msg = (
+                    f"Decoder '{decoder_name}' uses target_node_features {leaking}, which pass the input to the "
+                    "decoder outside the latent state. Use only coordinates, forcings or trainable_parameters."
+                )
+                raise ValueError(msg)
+
+    def _validate_batch(
+        self,
+        x: dict[str, Tensor],
+        grid_shard_sizes: DatasetShardSizes | None,
+        model_comm_group: Optional[ProcessGroup],
+    ) -> tuple[int, int, dict[str, bool]]:
+        """Return batch size, ensemble size and per-dataset sharding, checking they are consistent."""
         batch_size = self._get_consistent_dim(x, 0)
         ensemble_size = self._get_consistent_dim(x, 2)
 
         in_out_sharded = self._resolve_in_out_sharded(
-            dataset_names=dataset_names,
+            dataset_names=list(x.keys()),
             grid_shard_sizes=grid_shard_sizes,
         )
-        for dataset_name in dataset_names:
+        for dataset_name in x.keys():
             self._assert_valid_sharding(batch_size, ensemble_size, in_out_sharded[dataset_name], model_comm_group)
 
-        # Process each dataset through its corresponding encoder
+        return batch_size, ensemble_size, in_out_sharded
+
+    def _encode(
+        self,
+        x: dict[str, Tensor],
+        *,
+        batch_size: int,
+        grid_shard_sizes: DatasetShardSizes | None,
+        model_comm_group: Optional[ProcessGroup],
+    ) -> tuple[Tensor, ShardSizes, dict[str, Tensor], dict[str, Tensor | None]]:
+        """Run the encoders, latent aggregator and processor.
+
+        Returns
+        -------
+        tuple
+            ``(x_latent, shard_sizes_hidden, x_data_latent_dict, x_skip_dict)``: the processed
+            hidden latent state (sharded), its shard sizes, and per input dataset the encoder's
+            data-node output and the residual skip tensor.
+        """
         dataset_latents = {}
         x_skip_dict = {}
         x_data_latent_dict = {}
-        shard_sizes_data_dict = {}
 
         x_hidden_latent = self.node_attributes(self._graph_name_hidden, batch_size=batch_size)
         shard_sizes_hidden = get_shard_sizes(x_hidden_latent, 0, model_comm_group)
@@ -369,7 +530,6 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 dataset_name=dataset_name,
             )
             x_skip_dict[dataset_name] = x_skip
-            shard_sizes_data_dict[dataset_name] = shard_sizes_data
 
             (
                 encoder_edge_attr,
@@ -426,7 +586,23 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         if self.latent_skip:
             x_latent_proc = x_latent_proc + x_latent
 
-        # Decoder
+        return x_latent_proc, shard_sizes_hidden, x_data_latent_dict, x_skip_dict
+
+    def _decode(
+        self,
+        x_latent: Tensor,
+        x: dict[str, Tensor],
+        *,
+        x_data_latent_dict: dict[str, Tensor],
+        x_skip_dict: dict[str, Tensor | None],
+        batch_size: int,
+        ensemble_size: int,
+        shard_sizes_hidden: ShardSizes,
+        in_out_sharded: dict[str, bool],
+        grid_shard_sizes: DatasetShardSizes | None,
+        model_comm_group: Optional[ProcessGroup],
+    ) -> dict[str, Tensor]:
+        """Decode the hidden latent state into every target dataset."""
         x_out_dict = {}
         for dataset_name in self.target_datasets:
             x_target_latent, shard_sizes_target = self._assemble_targets(
@@ -455,7 +631,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
 
             decoder_name = self.dataset2decoder[dataset_name]
             x_out = self.decoder[decoder_name](
-                (x_latent_proc, x_target_latent),
+                (x_latent, x_target_latent),
                 batch_size=batch_size,
                 shard_info=dec_shard_info,
                 edge_attr=decoder_edge_attr,

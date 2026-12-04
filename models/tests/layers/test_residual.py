@@ -296,3 +296,9 @@ def test_spectral_ornstein_truncation_has_filter():
     assert hasattr(conn, "filter")
     assert hasattr(conn, "x_fsht")
     assert hasattr(conn, "x_isht")
+
+
+def test_no_residual_returns_none(flat_data):
+    from anemoi.models.layers.residual import NoResidual
+
+    assert NoResidual(step=-1)(flat_data, n_step_output=2) is None

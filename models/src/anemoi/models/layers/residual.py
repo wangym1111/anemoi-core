@@ -57,6 +57,24 @@ class BaseResidualConnection(nn.Module, ABC):
         return x.unsqueeze(1).expand(-1, n_step_output, -1, -1, -1)
 
 
+class NoResidual(BaseResidualConnection):
+    """Disable the residual connection.
+
+    Returns ``None`` so the model output is the decoder output alone. Use this for
+    autoencoders, where adding the input back would let it bypass the latent space.
+    """
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        grid_shard_sizes=None,
+        model_comm_group=None,
+        n_step_output: int | None = None,
+    ) -> None:
+        """Return no residual."""
+        return None
+
+
 class SkipConnection(BaseResidualConnection):
     """Skip connection module
 

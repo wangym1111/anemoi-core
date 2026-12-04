@@ -68,3 +68,10 @@ def test_truncated_connection_mixed_mode_rejected() -> None:
                 },
             }
         )
+
+
+def test_no_residual_schema_accepts_merged_step() -> None:
+    from anemoi.models.schemas.residual import NoResidualSchema
+
+    schema = NoResidualSchema(**{"_target_": "anemoi.models.layers.residual.NoResidual", "step": -1})
+    assert schema.model_dump(by_alias=True) == {"_target_": "anemoi.models.layers.residual.NoResidual"}

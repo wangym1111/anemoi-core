@@ -28,6 +28,11 @@ model:
       target_node_features: [ "coordinates" ]
   processor:
     _target_: anemoi.models.layers.processor.NoOpProcessor
+  # No input skip: the reconstruction must come from the latent state alone.
+  residual:
+    datasets:
+      data:
+        _target_: anemoi.models.layers.residual.NoResidual
 
 diagnostics:
   plot:
