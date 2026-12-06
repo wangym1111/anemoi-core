@@ -3,7 +3,7 @@ defaults:
 - dataloader: native_grid
 - diagnostics: evaluation
 - system: example
-- graph: encoder_decoder_only
+- graph: limited_area_autoencoder
 - model: graphtransformer
 - task: autoencoder
 - training: single
@@ -26,8 +26,12 @@ model:
   decoders:
     "0":
       target_node_features: [ "coordinates" ]
+  # Latent processing on hidden -> hidden edges; part of the encoder side, since
+  # encode_latent() returns the latent state after the processor.
   processor:
-    _target_: anemoi.models.layers.processor.NoOpProcessor
+    _target_: anemoi.models.layers.processor.GraphTransformerProcessor
+    num_layers: 2
+    num_chunks: 2  # must divide num_layers
   # No input skip: the reconstruction must come from the latent state alone.
   residual:
     datasets:

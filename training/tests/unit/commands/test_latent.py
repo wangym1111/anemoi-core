@@ -12,6 +12,7 @@ import pytest
 
 from anemoi.training.commands.latent import _batched
 from anemoi.training.commands.latent import _default_dataset_name
+from anemoi.training.commands.latent import _model_variable_indices
 from anemoi.training.commands.latent import _read_anemoi_batch
 from anemoi.training.commands.latent import _sample_indices
 from anemoi.training.commands.latent import _validate_anemoi_dataset_shape
@@ -57,3 +58,53 @@ def test_validate_anemoi_dataset_shape() -> None:
 
     with pytest.raises(ValueError, match="Expected Anemoi dataset shape"):
         _validate_anemoi_dataset_shape(np.zeros((2, 3, 4), dtype=np.float32), member_index=0)
+
+
+class _IndexCollection:
+    def __init__(self, names: list[str]) -> None:
+        self.name_to_index = {name: index for index, name in enumerate(names)}
+
+
+class _LatentInterface:
+    def __init__(self, names: list[str]) -> None:
+        self.data_indices = {"data": _IndexCollection(names)}
+
+
+class _NamedDataset:
+    def __init__(self, values: np.ndarray, variables: list[str]) -> None:
+        self.values = values
+        self.variables = variables
+        self.shape = values.shape
+
+    def __getitem__(self, key: object) -> np.ndarray:
+        return self.values[key]
+
+
+def test_model_variable_indices_selects_and_reorders_by_name() -> None:
+    data = _NamedDataset(np.zeros((1, 4, 1, 2), dtype=np.float32), ["a", "b", "c", "d"])
+
+    indices = _model_variable_indices(_LatentInterface(["c", "a"]), "data", data)
+
+    assert indices == [2, 0]
+
+
+def test_model_variable_indices_rejects_missing_variables() -> None:
+    data = _NamedDataset(np.zeros((1, 2, 1, 2), dtype=np.float32), ["a", "b"])
+
+    with pytest.raises(ValueError, match="'z'"):
+        _model_variable_indices(_LatentInterface(["a", "z"]), "data", data)
+
+
+def test_model_variable_indices_skips_unnamed_data() -> None:
+    data = np.zeros((1, 2, 1, 2), dtype=np.float32)
+
+    assert _model_variable_indices(_LatentInterface(["a"]), "data", data) is None
+
+
+def test_read_anemoi_batch_selects_variables() -> None:
+    data = np.arange(2 * 4 * 1 * 3, dtype=np.float32).reshape(2, 4, 1, 3)
+
+    batch = _read_anemoi_batch(data, [0, 1], member_index=0, variable_indices=[3, 1])
+
+    assert tuple(batch.shape) == (2, 1, 3, 2)
+    np.testing.assert_array_equal(batch[:, 0].numpy(), np.moveaxis(data[0:2, [3, 1], 0, :], 1, 2))

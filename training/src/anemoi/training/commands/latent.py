@@ -118,6 +118,7 @@ def encode_dataset(
     dataset_name = dataset_name or _default_dataset_name(model)
     data = open_dataset(dataset)
     _validate_anemoi_dataset_shape(data, member_index)
+    variable_indices = _model_variable_indices(model, dataset_name, data)
 
     indices = list(_sample_indices(data.shape[0], start_index, end_index))
     if not indices:
@@ -150,7 +151,7 @@ def encode_dataset(
 
     cursor = 0
     for batch_indices in _batched(indices, batch_size):
-        batch = _read_anemoi_batch(data, batch_indices, member_index).to(model_device(model))
+        batch = _read_anemoi_batch(data, batch_indices, member_index, variable_indices).to(model_device(model))
         latent = model.encode_latent_step({dataset_name: batch})
         z = _as_numpy(latent["z"])
         logvar = np.zeros_like(z, dtype=z.dtype)
@@ -230,6 +231,7 @@ def decode_latent(
         sample_indices = np.arange(z_array.shape[0])
     data = open_dataset(template_dataset)
     _validate_anemoi_dataset_shape(data, member_index)
+    variable_indices = _model_variable_indices(model, dataset_name, data)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     root = zarr.open_group(str(output), mode="w")
@@ -244,7 +246,7 @@ def decode_latent(
     for start in range(0, int(z_array.shape[0]), batch_size):
         stop = min(start + batch_size, int(z_array.shape[0]))
         selected = [int(i) for i in sample_indices[start:stop]]
-        template = _read_anemoi_batch(data, selected, member_index).to(model_device(model))
+        template = _read_anemoi_batch(data, selected, member_index, variable_indices).to(model_device(model))
         latent_batch = {
             "z": torch.as_tensor(np.asarray(z_array[start:stop]), device=model_device(model)),
         }
@@ -383,13 +385,47 @@ def _validate_anemoi_dataset_shape(data: Any, member_index: int) -> None:
         raise IndexError(msg)
 
 
-def _read_anemoi_batch(data: Any, indices: list[int], member_index: int) -> torch.Tensor:
+def _model_variable_indices(model: torch.nn.Module, dataset_name: str, data: Any) -> list[int] | None:
+    """Return the dataset positions of the model's variables, in the model's order.
+
+    The model was trained on the variables of its data indices, which can be a
+    subset (``select``/``drop``) or a reordering of the dataset's variables.
+    Returns ``None`` when the dataset does not name its variables.
+    """
+    dataset_variables = getattr(data, "variables", None)
+    if dataset_variables is None:
+        return None
+
+    model_variables = list(model.data_indices[dataset_name].name_to_index)
+
+    position = {name: index for index, name in enumerate(dataset_variables)}
+    missing = [name for name in model_variables if name not in position]
+    if missing:
+        msg = f"Dataset is missing {len(missing)} variable(s) the model was trained on: {missing}."
+        raise ValueError(msg)
+
+    LOG.info(
+        "Selecting %d of the dataset's %d variables, in the model's order.",
+        len(model_variables),
+        len(dataset_variables),
+    )
+    return [position[name] for name in model_variables]
+
+
+def _read_anemoi_batch(
+    data: Any,
+    indices: list[int],
+    member_index: int,
+    variable_indices: list[int] | None = None,
+) -> torch.Tensor:
     selection: slice | list[int]
     if indices and indices == list(range(indices[0], indices[-1] + 1)):
         selection = slice(indices[0], indices[-1] + 1)
     else:
         selection = indices
     values = np.asarray(data[selection, :, member_index, :], dtype=np.float32)
+    if variable_indices is not None:
+        values = values[:, variable_indices]
     values = np.moveaxis(values, 1, 2)
     values = values[:, None, :, :]
     return torch.from_numpy(values)
