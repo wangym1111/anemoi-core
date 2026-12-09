@@ -1,0 +1,78 @@
+defaults:
+- data: zarr
+- dataloader: native_grid
+- diagnostics: evaluation
+- system: example
+- graph: limited_area_autoencoder_smooth_decoder
+- model: graphtransformer
+- task: autoencoder
+- training: single
+- override training/checkpoint/source: local
+- override training/checkpoint/loading: transfer_learning
+- _self_
+
+config_validation: True
+
+### Retrain ONLY the decoder of a trained autoencoder on the smooth-decoder graph.
+##
+## The encoder, processor and hidden nodes are unchanged and frozen, so the latent codes
+## (and anything built on them: encoded ensembles, latent B) stay valid. Decoder weights
+## with unchanged shapes are transferred as a warm start; the decoder edge projection and
+## edge parameters change shape (new graph, extra gauss_weight attribute) and are
+## re-initialised (logged as skipped mismatches).
+##
+## Usage (other settings as in your autoencoder run; model.num_channels etc. must match it):
+##   anemoi-training train --config-name=autoencoder_smooth_decoder \
+##       training.checkpoint.source.path=/path/to/last.ckpt
+
+model:
+  model:
+    _target_: anemoi.models.models.AnemoiModelEncProcDec
+    latent_skip: False
+  decoders:
+    "0":
+      target_node_features: [ "coordinates" ]
+      mapper:
+        # the decoder edges carry the Gaussian distance weight as an extra feature
+        sub_graph_edge_attributes: [ edge_length, edge_dirs, gauss_weight ]
+  processor:
+    _target_: anemoi.models.layers.processor.GraphTransformerProcessor
+    num_layers: 2
+    num_chunks: 2  # must divide num_layers
+  residual:
+    datasets:
+      data:
+        _target_: anemoi.models.layers.residual.NoResidual
+
+training:
+  checkpoint:
+    modifiers:
+    - _target_: anemoi.training.checkpoint.modifiers.freezing.FreezingModifierStage
+      # everything upstream of the latent: z = encode_latent(x) is unchanged
+      submodules_to_freeze:
+      - model.model.encoder
+      - model.model.encoder_graph_provider
+      - model.model.processor
+      - model.model.processor_graph_provider
+      - model.model.node_attributes
+      - model.model.latent_aggregator
+      strict: true
+
+diagnostics:
+  plot:
+    callbacks:
+      - _target_: anemoi.training.diagnostics.callbacks.plot.PlotSample
+        dataset_names: ${diagnostics.plot.datasets_to_plot}
+        sample_idx: ${diagnostics.plot.sample_idx}
+        per_sample : 6
+        parameters:
+        - z_500
+        - t_850
+        - u_850
+        - v_850
+        - 2t
+        - tp
+        every_n_batches: ${diagnostics.plot.frequency.batch}
+        accumulation_levels_plot: [0, 0.05, 0.1, 0.25, 0.5, 1, 1.5, 2, 3, 4, 5, 6, 7, 100] # in mm
+        precip_and_related_fields: ${diagnostics.plot.precip_and_related_fields}
+        colormaps: ${diagnostics.plot.colormaps}
