@@ -61,6 +61,17 @@ class RadialBasisFeaturesSchema(BaseModel):
     dtype: str = Field(default="float32", description="Data type for computations")
 
 
+class GaussianDistanceWeightsSchema(BaseModel):
+    target_: Literal["anemoi.graphs.edges.attributes.GaussianDistanceWeights"] = Field(..., alias="_target_")
+    "Gaussian weights exp(-d^2 / (2 sigma^2)) of the edge length d (radians), normalised per target node"
+    sigma: float = Field(default=1.0, gt=0, description="Width of the Gaussian in radians (great-circle angle)")
+    norm: ImplementedNormalisationSchema = Field(default="l1", description="Normalisation per target node")
+
+
 EdgeAttributeSchema = (
-    BaseEdgeAttributeSchema | EdgeAttributeFromNodeSchema | DirectionalHarmonicsSchema | RadialBasisFeaturesSchema
+    BaseEdgeAttributeSchema
+    | EdgeAttributeFromNodeSchema
+    | DirectionalHarmonicsSchema
+    | RadialBasisFeaturesSchema
+    | GaussianDistanceWeightsSchema
 )
