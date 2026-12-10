@@ -1,0 +1,22 @@
+---
+# Data nodes only, for models that do not use a graph: AnemoiModelGridConvAutoEncoder
+# reshapes the data grid to an image and needs only its coordinates.
+overwrite: True
+
+nodes:
+  data:
+    node_builder:
+      _target_: anemoi.graphs.nodes.AnemoiDatasetNodes
+      dataset: ${dataloader.training.datasets.data.dataset_config}
+    attributes: ${graph.attributes.nodes}
+
+edges: []
+
+attributes:
+  nodes:
+    area_weight:  # used by the loss to weight grid points
+      _target_: anemoi.graphs.nodes.attributes.PlanarAreaWeights # options: Uniform
+      norm: unit-max
+  edges: {}
+
+post_processors: []

@@ -35,10 +35,9 @@ model:
       mapper:
         # the decoder edges carry the Gaussian distance weight as an extra feature
         sub_graph_edge_attributes: [ edge_length, edge_dirs, gauss_weight ]
+  # As in the trained autoencoder; the graph has no hidden -> hidden edges to match.
   processor:
-    _target_: anemoi.models.layers.processor.GraphTransformerProcessor
-    num_layers: 2
-    num_chunks: 2  # must divide num_layers
+    _target_: anemoi.models.layers.processor.NoOpProcessor
   residual:
     datasets:
       data:

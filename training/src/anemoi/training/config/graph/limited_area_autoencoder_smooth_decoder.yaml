@@ -8,7 +8,7 @@
 # the decoder edges carry a Gaussian distance weight that is ~0 at the cutoff, so a node
 # entering or leaving a grid point's set has almost no weight there.
 #
-# Encoder, processor and hidden nodes are IDENTICAL to the trained model, so its encoder
+# Encoder edges and hidden nodes must be IDENTICAL to the trained model, so its encoder
 # can be reused (frozen) and only the decoder retrained: see autoencoder_smooth_decoder.yaml.
 #
 # Scales with the hidden-mesh spacing s (icosahedral refinement 8: s ~ 27.6 km):
@@ -42,16 +42,10 @@ edges:
     source_mask_attr_name: null
     target_mask_attr_name: null
   attributes: ${graph.attributes.edges}
-# Processor configuration (unchanged)
-- source_name: "hidden"
-  target_name: "hidden"
-  edge_builders:
-  - _target_: anemoi.graphs.edges.MultiScaleEdges
-    x_hops: 1
-    scale_resolutions: ${graph.nodes.hidden.node_builder.resolution}
-    source_mask_attr_name: null
-    target_mask_attr_name: null
-  attributes: ${graph.attributes.edges}
+# No processor (hidden -> hidden) edges: the autoencoder uses NoOpProcessor. If such edges
+# exist, the model builds a graph provider for them, but NoOpProcessorSchema drops
+# sub_graph_edge_attributes, so it fails with "Edge attributes must be provided".
+# Add the MultiScaleEdges block back only for a checkpoint trained with a processor.
 # Decoder configuration: overlapping neighbourhoods with a distance taper
 - source_name: "hidden"
   target_name: "data"

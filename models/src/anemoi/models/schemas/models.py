@@ -66,6 +66,8 @@ class DefinedModels(str, Enum):
         "anemoi.models.models.transport_encoder_processor_decoder.AnemoiTransportTendModelEncProcDec"
     )
     ANEMOI_TRANSPORT_TEND_MODEL_ENC_PROC_DEC_SHORT = "anemoi.models.models.AnemoiTransportTendModelEncProcDec"
+    ANEMOI_MODEL_GRID_CONV_AUTOENCODER = "anemoi.models.models.grid_conv_autoencoder.AnemoiModelGridConvAutoEncoder"
+    ANEMOI_MODEL_GRID_CONV_AUTOENCODER_SHORT = "anemoi.models.models.AnemoiModelGridConvAutoEncoder"
 
 
 class Model(BaseModel):
@@ -236,6 +238,22 @@ class BaseModelSchema(PydanticBaseModel):
 
     @model_validator(mode="before")
     @classmethod
+    def grid_conv_model_needs_its_schema(cls, data: Any) -> Any:
+        """Keep a grid conv model from validating against a schema that would drop ``grid_conv``.
+
+        Without this, an error in ``model.grid_conv`` makes the union fall back to this schema.
+        """
+        try:
+            target = str(data["model"]["_target_"])
+        except (KeyError, TypeError):
+            return data
+        if "GridConvAutoEncoder" in target and not issubclass(cls, GridConvModelSchema):
+            msg = f"{target} is validated by GridConvModelSchema only."
+            raise ValueError(msg)
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
     def cast_encoder_decoder_keys_to_str(cls, data: Any) -> Any:
         """Cast encoder/decoder dict keys to str (YAML may parse them as int)."""
         for field in ("encoders", "decoders"):
@@ -381,7 +399,46 @@ class HierarchicalModelSchema(BaseModelSchema):
         return data
 
 
+class GridConvSchema(BaseModel):
+    """Settings of ``AnemoiModelGridConvAutoEncoder`` (a convolutional autoencoder on a regular grid)."""
+
+    grid_shape: Optional[dict[str, Annotated[list[PositiveInt], Field(min_length=2, max_length=2)]]] = Field(
+        default=None, examples=[{"data": [600, 800]}]
+    )
+    "Per dataset ``[ny, nx]`` of the row-major data grid; inferred from the coordinates when omitted."
+    channels: list[PositiveInt] = Field(default=[32, 64, 128, 256], min_length=1)
+    "Channels per resolution level; the grid is downsampled by 2 between levels (factor 2**(len-1))."
+    latent_channels: PositiveInt = Field(default=16)
+    "Channels of the latent state per latent grid cell."
+    num_res_blocks: NonNegativeInt = Field(default=2)
+    "Residual blocks per level in the encoder and the decoder."
+    norm: Literal["channel_layer", "none"] = Field(default="channel_layer")
+    "Per-grid-point LayerNorm over channels. Domain-wide norms (GroupNorm) would make increments non-local."
+    padding_mode: Literal["replicate", "reflect", "zeros"] = Field(default="replicate")
+    "Convolution padding at the domain boundary."
+    downsample: Literal["avgpool", "conv"] = Field(default="avgpool")
+    "Average pooling then conv3x3, or a stride-2 conv3x3."
+    upsample: Literal["bilinear", "bicubic"] = Field(default="bilinear")
+    "Smooth 2x interpolation before each decoder conv3x3 (no transposed convolutions)."
+    gradient_checkpointing: bool = Field(default=True)
+    "Recompute the activations of each level in the backward pass to save memory."
+
+
+class GridConvModelSchema(BaseModelSchema):
+    grid_conv: GridConvSchema = Field(default_factory=GridConvSchema)
+    "Settings of the grid convolutional autoencoder; the mapper and processor sections are not used."
+
+    @model_validator(mode="after")
+    def check_grid_conv_target(self) -> "GridConvModelSchema":
+        target = getattr(self.model.target_, "value", self.model.target_)
+        if "GridConvAutoEncoder" not in str(target):
+            msg = "model.grid_conv is only used by anemoi.models.models.AnemoiModelGridConvAutoEncoder."
+            raise ValueError(msg)
+        return self
+
+
 ModelSchema = Union[
+    GridConvModelSchema,
     BaseModelSchema,
     EnsModelSchema,
     HierarchicalModelSchema,

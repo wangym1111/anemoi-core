@@ -1,0 +1,52 @@
+# Convolutional autoencoder on the regular data grid (AnemoiModelGridConvAutoEncoder).
+#
+# Unlike the graph autoencoder, which decodes each grid point from a few hidden-mesh nodes
+# and so imprints the mesh on its output, this model downsamples the grid itself with
+# convolutions and decodes with smooth (bilinear/bicubic) upsampling: there is no mesh,
+# no decoder cells and no seams. The latent state is a coarse image with
+# latent_channels per cell, on a grid 2**(len(channels) - 1) times coarser than the data
+# (default [32, 64, 128, 256]: 8x, ~24 km for a 3 km grid).
+#
+# The data must be a regular grid flattened row-major (as a regional model's dataset is);
+# grid_shape is inferred from the coordinates and checked, or can be set per dataset.
+# Train on one GPU per model (num_gpus_per_model: 1): the grid is not sharded.
+defaults:
+- data: zarr
+- dataloader: native_grid
+- diagnostics: evaluation
+- system: example
+- graph: grid_only
+- model: graphtransformer  # only its dataset routing, decoder target features and bounding are used
+- task: autoencoder
+- training: single
+- _self_
+
+config_validation: True
+
+model:
+  model:
+    _target_: anemoi.models.models.AnemoiModelGridConvAutoEncoder
+    latent_skip: False
+  processor:
+    _target_: anemoi.models.layers.processor.NoOpProcessor
+  decoders:
+    "0":
+      # The decoder sees the input only through the latent state.
+      target_node_features: [ "coordinates" ]
+  residual:
+    datasets:
+      data:
+        _target_: anemoi.models.layers.residual.NoResidual
+  node_trainable_parameters:
+    data: 0  # per-grid-point learned features would let the model memorise locations
+  compile: []
+  grid_conv:
+    grid_shape: null  # e.g. {data: [ny, nx]}; inferred from the coordinates when null
+    channels: [32, 64, 128, 256]
+    latent_channels: 16
+    num_res_blocks: 2
+    norm: channel_layer  # per-grid-point; no domain-wide statistics (keeps increments local)
+    padding_mode: replicate
+    downsample: avgpool
+    upsample: bilinear
+    gradient_checkpointing: True
