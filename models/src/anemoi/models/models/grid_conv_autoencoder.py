@@ -21,6 +21,14 @@ The data grid must be a regular grid flattened in row-major order, as in an anem
 built from a regional model (e.g. a Lambert-conformal grid). ``grid_shape`` can be given or
 is inferred from the node coordinates; either way it is checked against them.
 
+Optionally (``grid_conv.latent_transformer.num_layers > 0``) a transformer works on the latent
+grid: after the last convolution stage of the encoder and before the first upsampling stage of
+the decoder. It uses neighbourhood attention: every latent cell attends to the cells within
+``window_radius`` of it, with a learned bias per relative offset. Unlike global attention this
+keeps the decoder local (a latent increment changes the output only within a bounded distance,
+which latent-space localisation in DA relies on), and unlike fixed (Swin) windows it has no
+window boundaries that could imprint seams.
+
 The graph only needs the data nodes: no hidden nodes and no edges are used.
 """
 
@@ -199,6 +207,116 @@ def _run(module: nn.Module, x: Tensor, use_checkpoint: bool) -> Tensor:
     return module(x)
 
 
+# --------------------------------------------------------------------------- #
+# Latent transformer (neighbourhood attention on the latent image)
+# --------------------------------------------------------------------------- #
+
+
+def neighborhood_attention(q: Tensor, k: Tensor, v: Tensor, radius: int, bias: Optional[Tensor] = None) -> Tensor:
+    """Attention of every cell of an image to the cells within ``radius`` of it.
+
+    ``q``, ``k``, ``v`` have shape ``(n, heads, h, w, head_dim)``. Cell ``(i, j)`` attends to the
+    cells ``(i + dy, j + dx)`` with ``|dy|, |dx| <= radius`` that lie inside the image; ``bias``
+    ``(heads, (2 * radius + 1) ** 2)`` is a learned score per head and relative offset, with
+    offsets ordered row-major from ``(-radius, -radius)``. The window is centred on each cell (no
+    fixed window partition), so the operation is translation-equivariant away from the boundary
+    and the output at a cell does not depend on cells further than ``radius`` away.
+
+    Cost and memory are linear in the number of cells: the ``(2 * radius + 1) ** 2`` offsets are
+    visited one at a time and only their scores are stored.
+    """
+    n, heads, h, w, head_dim = q.shape
+    size = 2 * radius + 1
+    pad = (0, 0, radius, radius, radius, radius)
+    k_pad, v_pad = F.pad(k, pad), F.pad(v, pad)
+    inside = F.pad(torch.ones(h, w, dtype=torch.bool, device=q.device), (radius, radius, radius, radius))
+    offsets = [(dy, dx) for dy in range(size) for dx in range(size)]
+
+    scale = head_dim**-0.5
+    scores = torch.stack([(q * k_pad[:, :, dy : dy + h, dx : dx + w]).sum(-1) for dy, dx in offsets], dim=2) * scale
+    if bias is not None:
+        scores = scores + bias.to(scores.dtype)[None, :, :, None, None]
+    valid = torch.stack([inside[dy : dy + h, dx : dx + w] for dy, dx in offsets])  # (offsets, h, w)
+    weights = scores.masked_fill(~valid, float("-inf")).softmax(dim=2)  # the centre is always valid
+
+    out = torch.zeros_like(q)
+    for o, (dy, dx) in enumerate(offsets):
+        out = out + weights[:, :, o, ..., None] * v_pad[:, :, dy : dy + h, dx : dx + w]
+    return out
+
+
+class LatentTransformerBlock(nn.Module):
+    """Pre-norm transformer block on an image ``(n, channels, h, w)`` with neighbourhood attention.
+
+    LayerNorm acts on the channels of each cell separately (as ``ChannelLayerNorm``), and the
+    attention and MLP output projections start at zero, so a new block is the identity: a model
+    with it reproduces the trained convolutional autoencoder it is warm-started from.
+    """
+
+    def __init__(self, channels: int, *, num_heads: int, window_radius: int, mlp_hidden_ratio: int) -> None:
+        super().__init__()
+        if channels % num_heads != 0:
+            msg = f"latent_transformer.num_heads ({num_heads}) must divide the bottleneck channels ({channels})."
+            raise ValueError(msg)
+        if window_radius < 1:
+            msg = f"latent_transformer.window_radius must be at least 1, got {window_radius}."
+            raise ValueError(msg)
+        self.num_heads = num_heads
+        self.window_radius = window_radius
+        self.norm_attn = nn.LayerNorm(channels)
+        self.qkv = nn.Linear(channels, 3 * channels)
+        self.proj = nn.Linear(channels, channels)
+        self.relative_bias = nn.Parameter(torch.zeros(num_heads, (2 * window_radius + 1) ** 2))
+        self.norm_mlp = nn.LayerNorm(channels)
+        hidden = mlp_hidden_ratio * channels
+        self.mlp = nn.Sequential(nn.Linear(channels, hidden), nn.GELU(), nn.Linear(hidden, channels))
+        for layer in (self.proj, self.mlp[-1]):
+            nn.init.zeros_(layer.weight)
+            nn.init.zeros_(layer.bias)
+
+    def forward(self, x: Tensor) -> Tensor:
+        t = x.permute(0, 2, 3, 1)  # (n, h, w, channels)
+        qkv = einops.rearrange(
+            self.qkv(self.norm_attn(t)), "n h w (three heads d) -> three n heads h w d", three=3, heads=self.num_heads
+        )
+        attn = neighborhood_attention(qkv[0], qkv[1], qkv[2], self.window_radius, self.relative_bias)
+        t = t + self.proj(einops.rearrange(attn, "n heads h w d -> n h w (heads d)"))
+        t = t + self.mlp(self.norm_mlp(t))
+        return t.permute(0, 3, 1, 2).contiguous()
+
+
+class LatentTransformer(nn.Module):
+    """``num_layers`` ``LatentTransformerBlock``; with ``num_layers == 0`` it is the identity and has no parameters.
+
+    Each block widens the reach of the encoder or decoder by ``window_radius`` latent cells.
+    """
+
+    def __init__(
+        self,
+        channels: int,
+        *,
+        num_layers: int = 0,
+        num_heads: int = 8,
+        window_radius: int = 3,
+        mlp_hidden_ratio: int = 4,
+        gradient_checkpointing: bool = False,
+    ) -> None:
+        super().__init__()
+        self.gradient_checkpointing = gradient_checkpointing
+        self.reach = num_layers * window_radius
+        self.blocks = nn.ModuleList(
+            LatentTransformerBlock(
+                channels, num_heads=num_heads, window_radius=window_radius, mlp_hidden_ratio=mlp_hidden_ratio
+            )
+            for _ in range(num_layers)
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        for block in self.blocks:
+            x = _run(block, x, self.gradient_checkpointing)
+        return x
+
+
 class GridConvEncoder(nn.Module):
     """Image ``(n, in_channels, H, W)`` to latent ``(n, latent_channels, H / f, W / f)``."""
 
@@ -213,6 +331,7 @@ class GridConvEncoder(nn.Module):
         padding_mode: str,
         downsample: str,
         gradient_checkpointing: bool,
+        latent_transformer: Optional[dict] = None,
     ) -> None:
         super().__init__()
         block = dict(norm=norm, padding_mode=padding_mode)
@@ -225,6 +344,10 @@ class GridConvEncoder(nn.Module):
                 layers.append(Downsample(ch, channels[level + 1], mode=downsample, padding_mode=padding_mode))
             stages.append(nn.Sequential(*layers))
         self.stages = nn.ModuleList(stages)
+        # Optional neighbourhood-attention transformer on the bottleneck, before the latent projection.
+        self.transformer = LatentTransformer(
+            channels[-1], gradient_checkpointing=gradient_checkpointing, **(latent_transformer or {})
+        )
         self.head = nn.Sequential(
             _norm(channels[-1], norm), nn.SiLU(), nn.Conv2d(channels[-1], latent_channels, 1)
         )
@@ -233,7 +356,7 @@ class GridConvEncoder(nn.Module):
         x = self.stem(x)
         for stage in self.stages:
             x = _run(stage, x, self.gradient_checkpointing)
-        return self.head(x)
+        return self.head(self.transformer(x))
 
 
 class GridConvDecoder(nn.Module):
@@ -251,12 +374,17 @@ class GridConvDecoder(nn.Module):
         padding_mode: str,
         upsample: str,
         gradient_checkpointing: bool,
+        latent_transformer: Optional[dict] = None,
     ) -> None:
         super().__init__()
         block = dict(norm=norm, padding_mode=padding_mode)
         self.gradient_checkpointing = gradient_checkpointing
         self.target_channels = target_channels
         self.stem = _conv3x3(latent_channels, channels[-1], padding_mode)
+        # Optional neighbourhood-attention transformer on the latent grid, before upsampling.
+        self.transformer = LatentTransformer(
+            channels[-1], gradient_checkpointing=gradient_checkpointing, **(latent_transformer or {})
+        )
         stages = []
         for level in range(len(channels) - 1, -1, -1):
             ch = channels[level]
@@ -272,7 +400,7 @@ class GridConvDecoder(nn.Module):
         )
 
     def forward(self, z: Tensor, target: Optional[Tensor]) -> Tensor:
-        x = self.stem(z)
+        x = self.transformer(self.stem(z))
         for stage in self.stages:
             x = _run(stage, x, self.gradient_checkpointing)
         if self.target_channels:
@@ -287,6 +415,9 @@ class GridConvDecoder(nn.Module):
 
 class AnemoiModelGridConvAutoEncoder(BaseGraphModel):
     """Convolutional autoencoder on a regular data grid, with the anemoi model interface.
+
+    Encoder: convolutions with downsampling, then (optionally) the latent transformer.
+    Decoder: (optionally) the latent transformer, then smooth upsampling and convolutions.
 
     Configured by ``model.grid_conv`` (see ``GridConvSchema``); dataset routing, decoder
     target features, residual and bounding come from the usual ``model`` sections. The
@@ -351,6 +482,7 @@ class AnemoiModelGridConvAutoEncoder(BaseGraphModel):
             norm=str(cfg.norm),
             padding_mode=str(cfg.padding_mode),
             gradient_checkpointing=bool(cfg.gradient_checkpointing),
+            latent_transformer=self._latent_transformer_settings(cfg),
         )
 
         grid_shapes = cfg.get("grid_shape") or {}
@@ -368,12 +500,15 @@ class AnemoiModelGridConvAutoEncoder(BaseGraphModel):
             self.latent_shapes[dataset_name] = (-(-shape[0] // f), -(-shape[1] // f))
             self.register_buffer(f"latent_latlons_{dataset_name}", self._coarsen_coordinates(latlon, shape), persistent=True)
             LOGGER.info(
-                "%s | dataset %s: grid %s -> latent grid %s x %d channels",
+                "%s | dataset %s: grid %s -> latent grid %s x %d channels; latent transformer: %d layers per side, "
+                "window radius %d cells",
                 type(self).__name__,
                 dataset_name,
                 shape,
                 self.latent_shapes[dataset_name],
                 common["latent_channels"],
+                common["latent_transformer"]["num_layers"],
+                common["latent_transformer"]["window_radius"],
             )
 
             self.encoder[self.dataset2encoder[dataset_name]] = GridConvEncoder(
@@ -382,6 +517,13 @@ class AnemoiModelGridConvAutoEncoder(BaseGraphModel):
             self.decoder[self.dataset2decoder[dataset_name]] = GridConvDecoder(
                 self.output_dim[dataset_name], self.target_dim[dataset_name], upsample=str(cfg.upsample), **common
             )
+
+    @staticmethod
+    def _latent_transformer_settings(cfg: DotDict) -> dict:
+        """``grid_conv.latent_transformer`` with defaults; ``num_layers: 0`` (the default) disables it."""
+        settings = {"num_layers": 0, "num_heads": 8, "window_radius": 3, "mlp_hidden_ratio": 4}
+        settings.update({key: int(value) for key, value in (cfg.get("latent_transformer") or {}).items()})
+        return settings
 
     # ----------------------------------------------------------- image <-> grid
     def _pad(self, x: Tensor) -> Tensor:

@@ -21,6 +21,7 @@ from anemoi.models.models.grid_conv_autoencoder import GridConvDecoder
 from anemoi.models.models.grid_conv_autoencoder import check_grid_shape
 from anemoi.models.models.grid_conv_autoencoder import infer_grid_shape
 from anemoi.models.models.grid_conv_autoencoder import latlon_to_xyz
+from anemoi.models.models.grid_conv_autoencoder import neighborhood_attention
 
 NY, NX = 10, 13  # not multiples of the downsampling factor: exercises the padding
 NAME_TO_INDEX = {"t": 0, "u": 1, "cos_julian_day": 2, "tp": 3}
@@ -238,3 +239,115 @@ def test_latent_api_rejects_ensemble_dimension() -> None:
 def test_grid_sharding_is_rejected() -> None:
     with pytest.raises(NotImplementedError, match="sharding"):
         _model()(_inputs(), grid_shard_sizes={"data": [65, 65]})
+
+
+# ----------------------------------------------------------------- latent transformer
+TRANSFORMER = {"num_layers": 1, "num_heads": 2, "window_radius": 2, "mlp_hidden_ratio": 2}
+
+
+def _randomize_transformer(module: torch.nn.Module, seed: int = 5) -> None:
+    """New transformer blocks are the identity (zero output projections); give them random weights."""
+    torch.manual_seed(seed)
+    with torch.no_grad():
+        for name, param in module.named_parameters():
+            if "transformer" in name:
+                param.normal_(0.0, 0.3)
+
+
+def _dense_reference(q, k, v, radius, bias):
+    """Full attention over all cells with a Chebyshev-distance mask and the per-offset bias."""
+    n, heads, h, w, d = q.shape
+    yy, xx = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
+    yy, xx = yy.flatten(), xx.flatten()
+    dy, dx = yy[None, :] - yy[:, None], xx[None, :] - xx[:, None]  # key - query
+    inside = (dy.abs() <= radius) & (dx.abs() <= radius)
+    size = 2 * radius + 1
+    offset = ((dy + radius) * size + (dx + radius)).clamp(0, size * size - 1)
+    scores = torch.einsum("nhqd,nhkd->nhqk", q.flatten(2, 3), k.flatten(2, 3)) * d**-0.5 + bias[:, offset]
+    weights = scores.masked_fill(~inside, float("-inf")).softmax(-1)
+    return torch.einsum("nhqk,nhkd->nhqd", weights, v.flatten(2, 3)).reshape(n, heads, h, w, d)
+
+
+@pytest.mark.parametrize("radius", [1, 2, 9])  # 9 covers the whole 5 x 7 image: full attention
+def test_neighborhood_attention_matches_dense_reference(radius: int) -> None:
+    torch.manual_seed(4)
+    q, k, v = (torch.randn(2, 3, 5, 7, 4, dtype=torch.float64) for _ in range(3))
+    bias = torch.randn(3, (2 * radius + 1) ** 2, dtype=torch.float64)
+    torch.testing.assert_close(neighborhood_attention(q, k, v, radius, bias), _dense_reference(q, k, v, radius, bias))
+
+
+def test_transformer_starts_as_identity_and_warm_starts_from_conv_model() -> None:
+    conv = _model().eval()
+    model = _model(latent_transformer=TRANSFORMER).eval()
+    result = model.load_state_dict(conv.state_dict(), strict=False)
+    assert not result.unexpected_keys
+    assert result.missing_keys and all(".transformer." in key for key in result.missing_keys)
+    x = _inputs()
+    torch.testing.assert_close(model(x)["data"], conv(x)["data"])
+
+
+def test_disabled_transformer_adds_no_parameters() -> None:
+    plain = _model()
+    disabled = _model(latent_transformer={**TRANSFORMER, "num_layers": 0})
+    assert plain.state_dict().keys() == disabled.state_dict().keys()
+
+
+def test_transformer_model_forward_latent_api_and_gradients() -> None:
+    model = _model(latent_transformer=TRANSFORMER, gradient_checkpointing=True)
+    _randomize_transformer(model)
+    x = _inputs()
+    model.eval()
+    out = model(x)["data"]
+    assert out.shape == (2, 1, 1, NY * NX, 3) and torch.isfinite(out).all()
+    assert not torch.allclose(out, _model()(x)["data"])  # the transformer changes the output
+    latent = model.encode_latent(x)
+    assert latent["z"].shape == (2, 3 * 4, 4)
+    torch.testing.assert_close(model.decode_latent(latent, x)["data"], out)
+
+    model.train()
+    model(x)["data"].square().mean().backward()
+    grads = {name: p.grad for name, p in model.named_parameters() if ".transformer." in name}
+    assert grads and all(g is not None and torch.isfinite(g).all() and g.abs().sum() > 0 for g in grads.values())
+
+
+def _transformer_decoder(**transformer) -> GridConvDecoder:
+    torch.manual_seed(2)
+    decoder = GridConvDecoder(
+        3, 0, channels=[8, 16, 16], latent_channels=4, num_res_blocks=1, norm="channel_layer", padding_mode="replicate",
+        upsample="bilinear", gradient_checkpointing=False, latent_transformer=transformer,
+    )
+    _randomize_transformer(decoder)
+    return decoder.eval()
+
+
+def test_transformer_decoder_is_translation_equivariant_in_the_interior() -> None:
+    decoder = _transformer_decoder(**TRANSFORMER)
+    z = torch.randn(1, 4, 24, 24)
+    out = decoder(z, None)  # 96 x 96
+    cropped = decoder(z[..., 1:], None)  # 96 x 92
+    m = 26 + 4 * 2 + 4  # conv reach + transformer reach (2 cells x 4 points) + margin
+    torch.testing.assert_close(cropped[..., m:-m, m : 92 - m], out[..., m:-m, m + 4 : 96 - m], atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize(("num_layers", "radius"), [(1, 2), (2, 1)])
+def test_transformer_decoder_response_is_local(num_layers: int, radius: int) -> None:
+    """One latent cell reaches num_layers * radius latent cells further than the convolutions alone (26 points)."""
+    decoder = _transformer_decoder(**{**TRANSFORMER, "num_layers": num_layers, "window_radius": radius})
+    assert decoder.transformer.reach == num_layers * radius
+    torch.manual_seed(3)
+    z = torch.randn(1, 4, 32, 32)
+    dz = torch.zeros_like(z)
+    dz[..., 16, 16] = 1.0
+    delta = (decoder(z + dz, None) - decoder(z, None)).abs().amax(1)[0]  # 128 x 128, cell (16, 16) -> points 64..67
+    reach = 26 + 4 * num_layers * radius
+    near = torch.zeros_like(delta, dtype=torch.bool)
+    near[64 - reach : 68 + reach, 64 - reach : 68 + reach] = True
+    assert delta[~near].max() == 0
+    conv_only = torch.zeros_like(near)
+    conv_only[64 - 26 : 68 + 26, 64 - 26 : 68 + 26] = True
+    assert delta[near & ~conv_only].max() > 0  # the transformer does extend the reach
+
+
+def test_transformer_heads_must_divide_bottleneck_channels() -> None:
+    with pytest.raises(ValueError, match="num_heads"):
+        _model(latent_transformer={**TRANSFORMER, "num_heads": 3})  # bottleneck has 16 channels

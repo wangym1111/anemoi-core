@@ -50,3 +50,5 @@ model:
     downsample: avgpool
     upsample: bilinear
     gradient_checkpointing: True
+    latent_transformer:
+      num_layers: 0  # > 0 adds a transformer on the latent grid; see autoencoder_gridconv_transformer.yaml

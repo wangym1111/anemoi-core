@@ -1,0 +1,33 @@
+# Convolutional autoencoder with a transformer on the latent grid:
+#
+#   encoder: conv stages (downsampling) -> transformer -> latent projection -> z
+#   decoder: z -> conv stem -> transformer -> conv stages (smooth upsampling) -> grid
+#
+# Everything else is as in autoencoder_gridconv.yaml. The transformer uses neighbourhood
+# attention: each latent cell attends to the cells within window_radius of it, so the
+# decoder stays local (a latent increment changes the output only within a bounded
+# distance) and has no window boundaries. Each block widens the reach of the encoder and of
+# the decoder by window_radius latent cells: with the defaults below, 2 x 3 = 6 latent cells
+# (48 grid points, ~144 km on a 3 km grid with the 8x downsampling) on top of the
+# convolutions' own reach. Lower num_layers or window_radius if latent localisation needs a
+# shorter decoder reach.
+#
+# num_heads must divide channels[-1] (the bottleneck width, 256 by default).
+#
+# Warm start from a trained autoencoder_gridconv run: the transformer starts as the identity
+# (zero output projections), so the model initially reproduces that autoencoder; the
+# convolution weights are transferred and the transformer weights start fresh:
+#   anemoi-training train --config-name=autoencoder_gridconv_transformer \
+#       training/checkpoint/source=local training/checkpoint/loading=transfer_learning \
+#       training.checkpoint.source.path=/path/to/last.ckpt
+defaults:
+- autoencoder_gridconv
+- _self_
+
+model:
+  grid_conv:
+    latent_transformer:
+      num_layers: 2
+      num_heads: 8
+      window_radius: 3
+      mlp_hidden_ratio: 4

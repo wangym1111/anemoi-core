@@ -399,6 +399,19 @@ class HierarchicalModelSchema(BaseModelSchema):
         return data
 
 
+class GridConvTransformerSchema(BaseModel):
+    """Neighbourhood-attention transformer on the latent grid of ``AnemoiModelGridConvAutoEncoder``."""
+
+    num_layers: NonNegativeInt = Field(default=0)
+    "Transformer blocks in the encoder (before the latent projection) and in the decoder (after it) each; 0 disables."
+    num_heads: PositiveInt = Field(default=8)
+    "Attention heads; must divide the bottleneck width channels[-1]."
+    window_radius: PositiveInt = Field(default=3)
+    "Attention neighbourhood: the latent cells within r cells, (2r+1)**2 in all. Each block widens the reach by r."
+    mlp_hidden_ratio: PositiveInt = Field(default=4)
+    "Hidden width of the MLP relative to channels[-1]."
+
+
 class GridConvSchema(BaseModel):
     """Settings of ``AnemoiModelGridConvAutoEncoder`` (a convolutional autoencoder on a regular grid)."""
 
@@ -422,6 +435,16 @@ class GridConvSchema(BaseModel):
     "Smooth 2x interpolation before each decoder conv3x3 (no transposed convolutions)."
     gradient_checkpointing: bool = Field(default=True)
     "Recompute the activations of each level in the backward pass to save memory."
+    latent_transformer: GridConvTransformerSchema = Field(default_factory=GridConvTransformerSchema)
+    "Optional transformer on the latent grid (disabled by default)."
+
+    @model_validator(mode="after")
+    def check_latent_transformer_heads(self) -> "GridConvSchema":
+        heads = self.latent_transformer.num_heads
+        if self.latent_transformer.num_layers and self.channels[-1] % heads != 0:
+            msg = f"latent_transformer.num_heads ({heads}) must divide the bottleneck channels ({self.channels[-1]})."
+            raise ValueError(msg)
+        return self
 
 
 class GridConvModelSchema(BaseModelSchema):
