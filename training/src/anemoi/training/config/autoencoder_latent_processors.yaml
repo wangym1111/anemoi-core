@@ -1,0 +1,79 @@
+defaults:
+- data: zarr
+- dataloader: native_grid
+- diagnostics: evaluation
+- system: example
+- graph: limited_area_autoencoder_latent_processors
+- model: graphtransformer
+- task: autoencoder
+- training: single
+- _self_
+
+config_validation: True
+
+### Graph autoencoder with a transformer on each side of the latent state
+### (AnemoiModelLatentProcessorAutoEncoder):
+##
+##   encoder: data --graph-transformer mapper--> hidden --processor--> z
+##   decoder: z --decoder_processor--> hidden --graph-transformer mapper--> data
+##
+## The mappers are those of the smooth-decoder autoencoder (Gaussian-weighted cutoff decoder
+## edges). Both processors are GraphTransformerProcessors attending along the short-range
+## hidden -> hidden edges of the graph (60 km cutoff), so with 2 layers each the decoder
+## reaches ~2 x 60 km + 55 km from a latent node, and the encoder likewise. Raise num_layers
+## for more context, lower it (or the edge cutoff) for more local increments.
+## To use a different setting on the decoder side, write decoder_processor out in full
+## instead of the ${model.processor} interpolation.
+##
+## Train from scratch:
+##   anemoi-training train --config-name=autoencoder_latent_processors
+##
+## Or warm-start from a trained graph autoencoder (mapper-only, NoOpProcessor) with the same
+## hidden nodes, encoder and decoder edges, model.num_channels and mapper settings. The
+## processors start as the identity (identity_init_processors), so the model initially
+## reproduces that autoencoder; the mapper weights are transferred and the processors are new:
+##   anemoi-training train --config-name=autoencoder_latent_processors \
+##       training/checkpoint/source=local training/checkpoint/loading=transfer_learning \
+##       training.checkpoint.source.path=/path/to/last.ckpt
+
+model:
+  model:
+    _target_: anemoi.models.models.AnemoiModelLatentProcessorAutoEncoder
+    latent_skip: False
+  identity_init_processors: True  # both processors start as the identity (zero residual branches)
+  # Encoder side: runs before the latent state; encode_latent returns its output.
+  processor:
+    num_layers: 2
+    num_chunks: 1
+  # Decoder side: runs on the latent state before the decoder mapper.
+  decoder_processor: ${model.processor}
+  decoders:
+    "0":
+      # The decoder sees the input only through the latent state.
+      target_node_features: [ "coordinates" ]
+      mapper:
+        # the decoder edges carry the Gaussian distance weight as an extra feature
+        sub_graph_edge_attributes: [ edge_length, edge_dirs, gauss_weight ]
+  residual:
+    datasets:
+      data:
+        _target_: anemoi.models.layers.residual.NoResidual
+
+diagnostics:
+  plot:
+    callbacks:
+      - _target_: anemoi.training.diagnostics.callbacks.plot.PlotSample
+        dataset_names: ${diagnostics.plot.datasets_to_plot}
+        sample_idx: ${diagnostics.plot.sample_idx}
+        per_sample : 6
+        parameters:
+        - z_500
+        - t_850
+        - u_850
+        - v_850
+        - 2t
+        - tp
+        every_n_batches: ${diagnostics.plot.frequency.batch}
+        accumulation_levels_plot: [0, 0.05, 0.1, 0.25, 0.5, 1, 1.5, 2, 3, 4, 5, 6, 7, 100] # in mm
+        precip_and_related_fields: ${diagnostics.plot.precip_and_related_fields}
+        colormaps: ${diagnostics.plot.colormaps}

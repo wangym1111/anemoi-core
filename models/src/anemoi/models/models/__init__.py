@@ -12,6 +12,7 @@ from .encoder_processor_decoder import AnemoiModelEncProcDec
 from .ens_encoder_processor_decoder import AnemoiEnsModelEncProcDec
 from .hierarchical import AnemoiModelEncProcDecHierarchical
 from .grid_conv_autoencoder import AnemoiModelGridConvAutoEncoder  # isort: skip
+from .latent_processor_autoencoder import AnemoiModelLatentProcessorAutoEncoder  # isort: skip
 
 from .transport_encoder_processor_decoder import AnemoiTransportModelEncProcDec  # isort: skip
 from .transport_encoder_processor_decoder import AnemoiTransportTendModelEncProcDec  # isort: skip
@@ -24,5 +25,6 @@ __all__ = [
     "AnemoiTransportTendModelEncProcDec",
     "AnemoiModelEncProcDecHierarchical",
     "AnemoiModelGridConvAutoEncoder",
+    "AnemoiModelLatentProcessorAutoEncoder",
     "AnemoiEnsModelEncProcDec",
 ]

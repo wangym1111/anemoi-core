@@ -68,6 +68,10 @@ class DefinedModels(str, Enum):
     ANEMOI_TRANSPORT_TEND_MODEL_ENC_PROC_DEC_SHORT = "anemoi.models.models.AnemoiTransportTendModelEncProcDec"
     ANEMOI_MODEL_GRID_CONV_AUTOENCODER = "anemoi.models.models.grid_conv_autoencoder.AnemoiModelGridConvAutoEncoder"
     ANEMOI_MODEL_GRID_CONV_AUTOENCODER_SHORT = "anemoi.models.models.AnemoiModelGridConvAutoEncoder"
+    ANEMOI_MODEL_LATENT_PROCESSOR_AUTOENCODER = (
+        "anemoi.models.models.latent_processor_autoencoder.AnemoiModelLatentProcessorAutoEncoder"
+    )
+    ANEMOI_MODEL_LATENT_PROCESSOR_AUTOENCODER_SHORT = "anemoi.models.models.AnemoiModelLatentProcessorAutoEncoder"
 
 
 class Model(BaseModel):
@@ -249,6 +253,9 @@ class BaseModelSchema(PydanticBaseModel):
             return data
         if "GridConvAutoEncoder" in target and not issubclass(cls, GridConvModelSchema):
             msg = f"{target} is validated by GridConvModelSchema only."
+            raise ValueError(msg)
+        if "LatentProcessorAutoEncoder" in target and not issubclass(cls, LatentProcessorAutoEncoderSchema):
+            msg = f"{target} is validated by LatentProcessorAutoEncoderSchema only."
             raise ValueError(msg)
         return data
 
@@ -460,8 +467,35 @@ class GridConvModelSchema(BaseModelSchema):
         return self
 
 
+ProcessorSchema = Union[
+    NoOpProcessorSchema,
+    GNNProcessorSchema,
+    GraphTransformerProcessorSchema,
+    TransformerProcessorSchema,
+    PointWiseMLPProcessorSchema,
+]
+
+
+class LatentProcessorAutoEncoderSchema(BaseModelSchema):
+    """``AnemoiModelLatentProcessorAutoEncoder``: ``processor`` before the latent, ``decoder_processor`` after it."""
+
+    decoder_processor: ProcessorSchema = Field(..., discriminator="target_")
+    "Processor between the latent state and the decoder mappers (same options as processor)."
+    identity_init_processors: bool = Field(default=True)
+    "Start both processors as the identity (zero residual branches); transformer processors only."
+
+    @model_validator(mode="after")
+    def check_latent_processor_target(self) -> "LatentProcessorAutoEncoderSchema":
+        target = getattr(self.model.target_, "value", self.model.target_)
+        if "LatentProcessorAutoEncoder" not in str(target):
+            msg = "model.decoder_processor is only used by anemoi.models.models.AnemoiModelLatentProcessorAutoEncoder."
+            raise ValueError(msg)
+        return self
+
+
 ModelSchema = Union[
     GridConvModelSchema,
+    LatentProcessorAutoEncoderSchema,
     BaseModelSchema,
     EnsModelSchema,
     HierarchicalModelSchema,

@@ -1,0 +1,90 @@
+---
+# limited_area_autoencoder_smooth_decoder.yaml plus short-range hidden -> hidden edges for the
+# processors of AnemoiModelLatentProcessorAutoEncoder (see autoencoder_latent_processors.yaml).
+#
+# Hidden nodes, encoder edges and decoder edges are identical to the smooth-decoder graph, so
+# a trained graph autoencoder can warm-start this model (only the processors are new).
+#
+# Both processors attend along the hidden -> hidden edges. Each GraphTransformerProcessor
+# layer moves information one edge, so the decoder reach is
+#   num_layers x cutoff_distance_km  +  decoder edge cutoff (55 km)
+# and the encoder reach likewise. CutOffEdges keep that short and isotropic; the default
+# MultiScaleEdges with scale_resolutions = resolution (levels 1..8) would connect nodes
+# across the whole domain in one hop, which defeats latent-space localisation.
+#
+# Scales with the hidden-mesh spacing s (icosahedral refinement 8: s ~ 27.6 km):
+#   processor cutoff_distance_km ~ 2.2 s  (60 km: 16-17 neighbours + self inside the domain, fewer at its edge)
+overwrite: True
+
+nodes:
+  # Data nodes
+  data:
+    node_builder:
+      _target_: anemoi.graphs.nodes.AnemoiDatasetNodes
+      dataset: ${dataloader.training.datasets.data.dataset_config}
+    attributes: ${graph.attributes.nodes}
+  # Hidden nodes: MUST match the checkpoint being fine-tuned (resolution, margin)
+  hidden:
+    node_builder:
+      _target_: anemoi.graphs.nodes.LimitedAreaTriNodes # options: LimitedAreaTriNodes, LimitedAreaHexNodes
+      resolution: 8 # icosahedral refinement level (~27.6 km); set to the checkpoint's value
+      reference_node_name: "data"
+      mask_attr_name: null # build hidden nodes around all data nodes
+      margin_radius_km: 10
+
+edges:
+# Encoder configuration (unchanged)
+- source_name: "data"
+  target_name: "hidden"
+  edge_builders:
+  - _target_: anemoi.graphs.edges.CutOffEdges # options: KNNEdges, CutOffEdges
+    cutoff_factor: 0.6 # only for cutoff method
+    source_mask_attr_name: null
+    target_mask_attr_name: null
+  attributes: ${graph.attributes.edges}
+# Processor configuration: short-range hidden -> hidden edges (used by both processors)
+- source_name: "hidden"
+  target_name: "hidden"
+  edge_builders:
+  - _target_: anemoi.graphs.edges.CutOffEdges
+    cutoff_distance_km: 60.0 # ~2.2 x hidden-mesh spacing
+    max_num_neighbours: 32
+    source_mask_attr_name: null
+    target_mask_attr_name: null
+  attributes: ${graph.attributes.edges}
+# Decoder configuration: overlapping neighbourhoods with a distance taper
+- source_name: "hidden"
+  target_name: "data"
+  edge_builders:
+  - _target_: anemoi.graphs.edges.CutOffEdges
+    # cutoff_factor would scale with the TARGET (3 km data) spacing: give the radius in km
+    cutoff_distance_km: 55.0 # ~2 x hidden-mesh spacing
+    max_num_neighbours: 32
+    source_mask_attr_name: null
+    target_mask_attr_name: null
+  attributes:
+    edge_length:
+      _target_: anemoi.graphs.edges.attributes.EdgeLength
+      norm: unit-std
+    edge_dirs:
+      _target_: anemoi.graphs.edges.attributes.EdgeDirection
+      norm: unit-std
+    gauss_weight:
+      _target_: anemoi.graphs.edges.attributes.GaussianDistanceWeights
+      sigma: 0.0026 # radians (~16.6 km = 0.6 x mesh spacing)
+      norm: l1 # sums to 1 over each grid point's neighbours
+
+post_processors: []
+
+attributes:
+  nodes:
+    area_weight:
+      _target_: anemoi.graphs.nodes.attributes.PlanarAreaWeights # options: Uniform
+      norm: unit-max
+  edges:
+    edge_length:
+      _target_: anemoi.graphs.edges.attributes.EdgeLength
+      norm: unit-std
+    edge_dirs:
+      _target_: anemoi.graphs.edges.attributes.EdgeDirection
+      norm: unit-std
