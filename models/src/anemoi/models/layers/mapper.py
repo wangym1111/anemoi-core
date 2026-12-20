@@ -1041,6 +1041,21 @@ class GNNBackwardMapper(GNNBaseMapper):
 
         mlp_hidden_dim = compute_mlp_hidden_dim(num_channels, mlp_hidden_ratio)
 
+        # Destination (data-node) features: ``encoded_data`` already has num_channels and is used as is
+        # (unchanged behaviour and state dict); narrower features such as coordinates or forcings, which
+        # an autoencoder decoder uses so that it sees the input through the latent state only, are embedded.
+        if in_channels_dst == num_channels:
+            self.emb_nodes_dst = nn.Identity()
+        else:
+            self.emb_nodes_dst = MLP(
+                in_features=in_channels_dst,
+                hidden_dim=mlp_hidden_dim,
+                out_features=num_channels,
+                layer_kernels=self.layer_factory,
+                n_extra_layers=mlp_extra_layers + 1,
+                mlp_implementation=mlp_implementation,
+            )
+
         self.proc = GraphConvMapperBlock(
             in_channels=num_channels,
             out_channels=num_channels,
@@ -1067,7 +1082,7 @@ class GNNBackwardMapper(GNNBaseMapper):
 
     def pre_process(self, x):
         x_src, x_dst = x
-        return x_src, x_dst
+        return x_src, self.emb_nodes_dst(x_dst)
 
     def post_process(self, x_dst):
         return self.node_data_extractor(x_dst)

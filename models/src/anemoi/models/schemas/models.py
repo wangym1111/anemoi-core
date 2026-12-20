@@ -483,6 +483,8 @@ class LatentProcessorAutoEncoderSchema(BaseModelSchema):
     "Processor between the latent state and the decoder mappers (same options as processor)."
     identity_init_processors: bool = Field(default=True)
     "Start both processors as the identity (zero residual branches); transformer processors only."
+    latent_channels: Optional[PositiveInt] = Field(default=None, examples=[32])
+    "Channels of z per hidden node, projected from/to num_channels per node; None: z has num_channels."
 
     @model_validator(mode="after")
     def check_latent_processor_target(self) -> "LatentProcessorAutoEncoderSchema":

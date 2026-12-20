@@ -135,6 +135,7 @@ def _config(
     decoder_processor: str | None = "graph_transformer",
     identity_init: bool = False,
     decoder_channels: int = CHANNELS,
+    latent_channels: int | None = None,
 ) -> DictConfig:
     config = {
         "num_channels": CHANNELS,
@@ -163,6 +164,8 @@ def _config(
     }
     if decoder_processor is not None:
         config["decoder_processor"] = _processor(decoder_processor, decoder_channels)
+    if latent_channels is not None:
+        config["latent_channels"] = latent_channels
     return OmegaConf.create(config)
 
 
@@ -243,13 +246,15 @@ def _reachable(edge_index: torch.Tensor, start: set[int], hops: int) -> set[int]
     return nodes
 
 
-def test_decoder_response_is_local() -> None:
+@pytest.mark.parametrize("latent_channels", [None, 4])
+def test_decoder_response_is_local(latent_channels: int | None) -> None:
     """A latent increment at one hidden node reaches only NUM_LAYERS processor hops + one decoder edge.
 
-    This is the support of the decoder Jacobian that latent-space localisation relies on.
+    This is the support of the decoder Jacobian that latent-space localisation relies on; the
+    per-node latent projections do not widen it.
     """
     graph = _graph()
-    model = _build(_config(), graph).eval()
+    model = _build(_config(latent_channels=latent_channels), graph).eval()
     x = _inputs(batch=1)
     z = model.encode_latent(x)["z"]
     node = (HY // 2) * HX + HX // 2  # centre hidden node
@@ -291,3 +296,93 @@ def test_identity_init_rejects_unsupported_processor_blocks() -> None:
     original = copy.deepcopy(model.processor.proc[0].projection.weight)
     zero_init_residual_branches(model.processor)
     assert original.abs().sum() > 0 and model.processor.proc[0].projection.weight.abs().sum() == 0
+
+
+# ----------------------------------------------------------------- GNN mappers
+def _gnn_mapper(target: str) -> dict:
+    return {
+        "_target_": f"anemoi.models.layers.mapper.{target}",
+        "num_channels": CHANNELS,
+        "trainable_size": 0,
+        "sub_graph_edge_attributes": EDGE_ATTRIBUTES,
+        "num_chunks": 1,
+        "mlp_extra_layers": 0,
+        "mlp_hidden_ratio": 1.0,
+        "mlp_implementation": "mlp",
+        "cpu_offload": False,
+        "gradient_checkpointing": False,
+        "layer_kernels": LAYER_KERNELS,
+    }
+
+
+def test_gnn_mappers_with_coordinate_decoder_targets() -> None:
+    """GNN + transformer: the GNN decoder embeds its (coordinate) target features, which are narrower than the
+    latent channels; it used to require encoded_data, which passes the input around the latent state."""
+    config = _config()
+    config.encoders["0"].mapper = _gnn_mapper("GNNForwardMapper")
+    config.decoders["0"].mapper = _gnn_mapper("GNNBackwardMapper")
+    model = _build(config, _graph()).eval()
+    assert model.target_dim["data"] != CHANNELS
+    assert not isinstance(model.decoder["0"].emb_nodes_dst, nn.Identity)
+    assert any(key.startswith("decoder.0.emb_nodes_dst.") for key in model.state_dict())
+    x = _inputs()
+    out = model(x)["data"]
+    assert out.shape == (2, 1, 1, NY * NX, 2) and torch.isfinite(out).all()
+    torch.testing.assert_close(model.decode_latent(model.encode_latent(x), x)["data"], out)
+
+
+def test_gnn_backward_mapper_keeps_encoded_data_targets_unchanged() -> None:
+    """With num_channels-wide targets (encoded_data) the destination features are used as before: no new weights."""
+    from anemoi.models.layers.mapper import GNNBackwardMapper
+
+    skip = ("_target_", "trainable_size", "sub_graph_edge_attributes")
+    common = {k: v for k, v in _gnn_mapper("GNNBackwardMapper").items() if k not in skip}
+    common["layer_kernels"] = OmegaConf.create(LAYER_KERNELS)
+    wide = GNNBackwardMapper(in_channels_src=CHANNELS, in_channels_dst=CHANNELS, out_channels_dst=2, edge_dim=3, **common)
+    assert isinstance(wide.emb_nodes_dst, nn.Identity)
+    assert not any("emb_nodes_dst" in key for key in wide.state_dict())
+
+
+# ----------------------------------------------------------------- latent_channels
+LATENT = 4
+
+
+def test_latent_channels_set_the_size_of_z() -> None:
+    model = _model(latent_channels=LATENT).eval()
+    assert model.latent_channels == LATENT
+    x = _inputs()
+    latent = model.encode_latent(x)
+    assert latent["z"].shape == (2, HY * HX, LATENT)
+    out = model(x)["data"]
+    assert out.shape == (2, 1, 1, NY * NX, 2)
+    torch.testing.assert_close(model.decode_latent(latent, x)["data"], out)
+    torch.testing.assert_close(model.decode_latent(latent["z"], x)["data"], out)
+
+
+def test_latent_channels_projections_are_trained() -> None:
+    model = _model(latent_channels=LATENT).train()
+    model(_inputs())["data"].square().mean().backward()
+    for name in ("to_latent", "from_latent"):
+        grads = [p.grad for n, p in model.named_parameters() if n.startswith(f"{name}.")]
+        assert grads and all(g is not None and torch.isfinite(g).all() for g in grads)
+        assert sum(g.abs().sum() for g in grads) > 0
+
+
+def test_decode_rejects_latent_of_the_wrong_width() -> None:
+    model = _model(latent_channels=LATENT).eval()
+    x = _inputs()
+    with pytest.raises(ValueError, match=f"{LATENT} channels"):
+        model.decode_latent(torch.zeros(2, HY * HX, CHANNELS), x)
+
+
+def test_unset_latent_channels_adds_no_parameters() -> None:
+    model = _model()
+    assert model.latent_channels == CHANNELS
+    assert isinstance(model.to_latent, nn.Identity) and isinstance(model.from_latent, nn.Identity)
+    assert not any(key.startswith(("to_latent.", "from_latent.")) for key in model.state_dict())
+    assert model.encode_latent(_inputs())["z"].shape[-1] == CHANNELS
+
+
+def test_latent_channels_must_be_positive() -> None:
+    with pytest.raises(ValueError, match="latent_channels"):
+        _model(latent_channels=0)

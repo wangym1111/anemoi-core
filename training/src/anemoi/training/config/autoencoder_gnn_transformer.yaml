@@ -1,0 +1,303 @@
+# ============================================================================
+# Graph autoencoder "GNN + transformer", trained from scratch
+# (AnemoiModelLatentProcessorAutoEncoder)
+#
+#   encoder: data (3 km grid) --GNN mapper--> hidden mesh --transformer x 4--> to_latent --> z
+#   decoder: z --> from_latent --transformer x 2--> hidden mesh --GNN mapper--> data (3 km grid)
+#
+#   component            type                       layers  channels                         params (**)
+#   -------------------  -------------------------  ------  -------------------------------  -----------
+#   encoder mapper       GNNForwardMapper           1 (*)   vars + 12 -> 512                 ~4.1 M
+#   encoder transformer  GraphTransformerProcessor  4       512 (16 heads x 32), MLP 2048    ~13.7 M
+#   to_latent            LayerNorm + Linear         1       512 -> 32 per hidden node        ~0.02 M
+#   latent z             hidden nodes x channels    -       ~1130 x 32 (~3.6e4 values)       -
+#   from_latent          Linear                     1       32 -> 512 per hidden node        ~0.02 M
+#   decoder transformer  GraphTransformerProcessor  2       512 (16 heads x 32), MLP 2048    ~6.8 M
+#   decoder mapper       GNNBackwardMapper          1 (*)   512 -> vars                      ~4.1 M
+#   (*)  one message-passing step from the grid to the mesh (or back)
+#   (**) for ~250 variables; plus 8 trainable features per edge and per node (the decoder
+#        edges alone, ~14 per grid point, add ~10 M)
+#   "vars + 12": the input variables plus 4 coordinate features (sin/cos lat/lon) and 8
+#   trainable features per grid point. The decoder gets only the coordinates at each grid
+#   point (embedded to 512) and must take everything else from z.
+#
+# num_channels (512) is the width of every component; latent_channels (32) is the size of z
+# per hidden node. to_latent / from_latent act on each hidden node separately, so they do not
+# change the reach below. With latent_channels: null there is no projection and z has
+# num_channels (512) values per hidden node.
+#
+# The two transformers attend along short hidden -> hidden edges (60 km cutoff, 16-17
+# neighbours per node), so each layer reaches one edge (<= 60 km) further:
+#   decoder reach from one latent node <= 2 x 60 km + 55 km (decoder edges) = 175 km
+#   encoder context of one latent node <= 4 x 60 km + its data -> hidden edges
+# The decoder is kept shallower on purpose: its reach bounds how far a latent increment
+# spreads in data assimilation, while the encoder only builds z_b and the ensemble Z'.
+#
+# Hidden mesh: icosahedral refinement 8 (~27.6 km), ~1130 nodes over the ~900 km box.
+#
+# Usage:
+#   anemoi-training train --config-name=autoencoder_gnn_transformer
+# Set the dataset (data / dataloader groups), the system paths and the training settings
+# as in your other runs; everything about the model and the graph is in this file.
+# ============================================================================
+defaults:
+- data: zarr
+- dataloader: native_grid
+- diagnostics: evaluation
+- system: example
+- task: autoencoder
+- training: single
+- _self_
+
+config_validation: True
+
+# ----------------------------------------------------------------------------
+# Graph: data grid, hidden mesh and the three edge sets
+# ----------------------------------------------------------------------------
+graph:
+  overwrite: True
+
+  nodes:
+    # Data nodes: the regional 3 km grid of the training dataset
+    data:
+      node_builder:
+        _target_: anemoi.graphs.nodes.AnemoiDatasetNodes
+        dataset: ${dataloader.training.datasets.data.dataset_config}
+      attributes: ${graph.attributes.nodes}
+    # Hidden nodes: the latent grid
+    hidden:
+      node_builder:
+        _target_: anemoi.graphs.nodes.LimitedAreaTriNodes
+        resolution: 8 # icosahedral refinement level (~27.6 km spacing)
+        reference_node_name: "data"
+        mask_attr_name: null # hidden nodes around all data nodes
+        margin_radius_km: 10
+
+  edges:
+  # Encoder: data -> hidden
+  - source_name: "data"
+    target_name: "hidden"
+    edge_builders:
+    - _target_: anemoi.graphs.edges.CutOffEdges
+      cutoff_factor: 0.6
+      source_mask_attr_name: null
+      target_mask_attr_name: null
+    attributes: ${graph.attributes.edges}
+  # Both transformers: hidden -> hidden, short range only (not MultiScaleEdges over all
+  # refinement levels, which would link the whole domain in one layer)
+  - source_name: "hidden"
+    target_name: "hidden"
+    edge_builders:
+    - _target_: anemoi.graphs.edges.CutOffEdges
+      cutoff_distance_km: 60.0 # ~2.2 x mesh spacing: 16-17 neighbours + self
+      max_num_neighbours: 32
+      source_mask_attr_name: null
+      target_mask_attr_name: null
+    attributes: ${graph.attributes.edges}
+  # Decoder: hidden -> data, overlapping neighbourhoods with a Gaussian distance taper
+  # (each grid point sees all hidden nodes within ~2 mesh spacings; no mesh seams)
+  - source_name: "hidden"
+    target_name: "data"
+    edge_builders:
+    - _target_: anemoi.graphs.edges.CutOffEdges
+      cutoff_distance_km: 55.0 # ~2 x mesh spacing, ~14 hidden nodes per grid point
+      max_num_neighbours: 32
+      source_mask_attr_name: null
+      target_mask_attr_name: null
+    attributes:
+      edge_length:
+        _target_: anemoi.graphs.edges.attributes.EdgeLength
+        norm: unit-std
+      edge_dirs:
+        _target_: anemoi.graphs.edges.attributes.EdgeDirection
+        norm: unit-std
+      gauss_weight:
+        _target_: anemoi.graphs.edges.attributes.GaussianDistanceWeights
+        sigma: 0.0026 # radians (~16.6 km = 0.6 x mesh spacing)
+        norm: l1 # sums to 1 over each grid point's neighbours
+
+  post_processors: []
+
+  attributes:
+    nodes:
+      area_weight:
+        _target_: anemoi.graphs.nodes.attributes.PlanarAreaWeights
+        norm: unit-max
+    edges:
+      edge_length:
+        _target_: anemoi.graphs.edges.attributes.EdgeLength
+        norm: unit-std
+      edge_dirs:
+        _target_: anemoi.graphs.edges.attributes.EdgeDirection
+        norm: unit-std
+
+# ----------------------------------------------------------------------------
+# Model
+# ----------------------------------------------------------------------------
+model:
+  num_channels: 512 # width of all components = latent channels per hidden node
+  cpu_offload: False
+  keep_batch_sharded: True
+
+  model:
+    _target_: anemoi.models.models.AnemoiModelLatentProcessorAutoEncoder
+    hidden_nodes_name: "hidden"
+    latent_skip: False # z is the transformer output; no shortcut around it
+
+  # Start both transformers as the identity (zero output layers of every block), so
+  # training starts from a plain GNN autoencoder and the transformers grow from there.
+  identity_init_processors: True
+
+  # Size of z per hidden node (null: z = transformer output with num_channels channels).
+  latent_channels: 32
+
+  layer_kernels:
+    LayerNorm:
+      _target_: anemoi.models.layers.normalization.AutocastLayerNorm # GNN memory
+    Linear:
+      _target_: torch.nn.Linear
+    Activation:
+      _target_: torch.nn.GELU
+    QueryNorm:
+      _target_: anemoi.models.layers.normalization.AutocastLayerNorm
+      bias: False
+    KeyNorm:
+      _target_: anemoi.models.layers.normalization.AutocastLayerNorm
+      bias: False
+
+  # --- Encoder (1): GNN mapper, data -> hidden ------------------------------
+  encoders:
+    "0":
+      source_datasets: [ "data" ]
+      dataset_fusing_strategy: "not_supported"
+      mapper:
+        _target_: anemoi.models.layers.mapper.GNNForwardMapper
+        num_channels: ${model.num_channels}
+        trainable_size: ${model.edge_trainable_parameters.data2hidden}
+        sub_graph_edge_attributes: [ edge_length, edge_dirs ]
+        num_chunks: 1
+        mlp_extra_layers: 0
+        mlp_hidden_ratio: 1.0
+        mlp_implementation: mlp
+        cpu_offload: ${model.cpu_offload}
+        gradient_checkpointing: True
+        layer_kernels: ${model.layer_kernels}
+
+  latent_aggregator:
+    _target_: anemoi.models.layers.aggregator.SumAggregator
+
+  # --- Encoder (2): transformer on the hidden mesh, output = latent z -------
+  processor:
+    _target_: anemoi.models.layers.processor.GraphTransformerProcessor
+    num_channels: ${model.num_channels}
+    num_layers: 4
+    num_chunks: 2 # layers per checkpointed chunk = num_layers / num_chunks
+    num_heads: 16 # head size 512 / 16 = 32
+    mlp_hidden_ratio: 4 # MLP width 2048
+    mlp_implementation: mlp
+    qk_norm: False
+    trainable_size: ${model.edge_trainable_parameters.hidden2hidden}
+    sub_graph_edge_attributes: [ edge_length, edge_dirs ]
+    cpu_offload: ${model.cpu_offload}
+    gradient_checkpointing: True
+    layer_kernels: ${model.layer_kernels}
+    shard_strategy: "edges"
+    graph_attention_backend: "triton" # "pyg" on machines without triton
+    edge_pre_mlp: False
+
+  # --- Decoder (1): transformer on the hidden mesh, input = latent z --------
+  decoder_processor:
+    _target_: anemoi.models.layers.processor.GraphTransformerProcessor
+    num_channels: ${model.num_channels} # must equal the latent channels
+    num_layers: 2 # sets the decoder reach (2 x 60 km)
+    num_chunks: 1
+    num_heads: 16
+    mlp_hidden_ratio: 4
+    mlp_implementation: mlp
+    qk_norm: False
+    trainable_size: ${model.edge_trainable_parameters.hidden2hidden}
+    sub_graph_edge_attributes: [ edge_length, edge_dirs ]
+    cpu_offload: ${model.cpu_offload}
+    gradient_checkpointing: True
+    layer_kernels: ${model.layer_kernels}
+    shard_strategy: "edges"
+    graph_attention_backend: "triton"
+    edge_pre_mlp: False
+
+  # --- Decoder (2): GNN mapper, hidden -> data -------------------------------
+  decoders:
+    "0":
+      target_datasets: [ "data" ]
+      # Only coordinates: the decoder sees the input through z alone.
+      target_node_features: [ "coordinates" ]
+      mapper:
+        _target_: anemoi.models.layers.mapper.GNNBackwardMapper
+        num_channels: ${model.num_channels}
+        trainable_size: ${model.edge_trainable_parameters.hidden2data}
+        # the decoder edges carry the Gaussian distance weight as an extra feature
+        sub_graph_edge_attributes: [ edge_length, edge_dirs, gauss_weight ]
+        num_chunks: 1
+        mlp_extra_layers: 0
+        mlp_hidden_ratio: 1.0
+        mlp_implementation: mlp
+        cpu_offload: ${model.cpu_offload}
+        gradient_checkpointing: True
+        layer_kernels: ${model.layer_kernels}
+
+  # No input -> output shortcut: the output must come from z only.
+  residual:
+    datasets:
+      data:
+        _target_: anemoi.models.layers.residual.NoResidual
+
+  output_mask:
+    datasets:
+      data:
+        _target_: anemoi.training.utils.masks.NoOutputMask
+
+  node_trainable_parameters:
+    data: 8
+    hidden: 8
+
+  edge_trainable_parameters:
+    data2hidden: 8
+    hidden2hidden: 8
+    hidden2data: 8
+
+  attributes:
+    edges:
+    - edge_length
+    - edge_dirs
+    nodes: []
+
+  bounding:
+    datasets:
+      data:
+      - _target_: anemoi.models.layers.bounding.ReluBounding # tp >= 0
+        variables:
+        - tp
+
+  compile:
+  - module: anemoi.models.layers.conv.GraphTransformerConv
+
+# ----------------------------------------------------------------------------
+# Diagnostics: sample plots of a few fields
+# ----------------------------------------------------------------------------
+diagnostics:
+  plot:
+    callbacks:
+    - _target_: anemoi.training.diagnostics.callbacks.plot.PlotSample
+      dataset_names: ${diagnostics.plot.datasets_to_plot}
+      sample_idx: ${diagnostics.plot.sample_idx}
+      per_sample: 6
+      parameters:
+      - z_500
+      - t_850
+      - u_850
+      - v_850
+      - 2t
+      - tp
+      every_n_batches: ${diagnostics.plot.frequency.batch}
+      accumulation_levels_plot: [0, 0.05, 0.1, 0.25, 0.5, 1, 1.5, 2, 3, 4, 5, 6, 7, 100] # in mm
+      precip_and_related_fields: ${diagnostics.plot.precip_and_related_fields}
+      colormaps: ${diagnostics.plot.colormaps}

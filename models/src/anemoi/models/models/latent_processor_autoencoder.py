@@ -11,8 +11,8 @@
 
 ::
 
-    encoder: data --mapper (GNN / graph transformer)--> hidden --processor--> z
-    decoder: z --decoder_processor--> hidden --mapper (GNN / graph transformer)--> data
+    encoder: data --mapper (GNN / graph transformer)--> hidden --processor--> [to_latent] --> z
+    decoder: z --> [from_latent] --decoder_processor--> hidden --mapper (GNN / graph transformer)--> data
 
 ``AnemoiModelEncProcDec`` trained as an autoencoder already runs ``model.processor`` before
 the latent state (``encode_latent`` returns its output). This model adds a second, separately
@@ -26,9 +26,16 @@ edges. Use short-range edges (e.g. ``CutOffEdges`` with a cutoff of ~2 mesh spac
 latent state is used for localised data assimilation, not ``MultiScaleEdges`` over all
 refinement levels, which link the whole domain in one hop.
 
+``model.latent_channels`` (optional) sets the size of z per hidden node separately from the
+network width ``num_channels``: ``to_latent`` (LayerNorm + linear, ``num_channels ->
+latent_channels``) follows the encoder-side processor and ``from_latent`` (linear,
+``latent_channels -> num_channels``) precedes the decoder-side processor. Both act on each
+hidden node separately, so they do not change the decoder's spatial reach. Unset (default),
+z is the processor output itself, with ``num_channels`` channels.
+
 With ``model.identity_init_processors`` (default) the residual branches of every processor
-block start at zero, so both processors start as the identity: the model then reproduces a
-trained mapper-only autoencoder whose weights it is warm-started from.
+block start at zero, so both processors start as the identity: without ``latent_channels`` the
+model then reproduces a trained mapper-only autoencoder whose weights it is warm-started from.
 """
 
 import logging
@@ -90,8 +97,9 @@ def zero_init_residual_branches(processor: nn.Module) -> None:
 class AnemoiModelLatentProcessorAutoEncoder(AnemoiModelEncProcDec):
     """Autoencoder ``mapper -> processor -> z -> decoder_processor -> mapper`` on a graph.
 
-    ``encode_latent`` returns ``z`` = output of ``processor`` (``batch x hidden_grid x channels``);
-    ``decode_latent`` runs ``decoder_processor`` and the decoder mapper. Train it with
+    ``encode_latent`` returns ``z`` (``batch x hidden_grid x latent_channels``): the output of
+    ``processor``, projected by ``to_latent`` when ``latent_channels`` is set; ``decode_latent``
+    runs ``from_latent``, ``decoder_processor`` and the decoder mapper. Train it with
     ``model.residual`` set to ``NoResidual`` and decoder ``target_node_features`` without
     ``encoded_data``/``prognostics``, as the latent API requires.
     """
@@ -120,21 +128,47 @@ class AnemoiModelLatentProcessorAutoEncoder(AnemoiModelEncProcDec):
             self.decoder_processor.num_channels != self.latent_aggregator.hidden_dim
         ):
             msg = (
-                f"Decoder processor number of channels ({self.decoder_processor.num_channels}) must match the latent "
-                f"channels ({self.latent_aggregator.hidden_dim})."
+                f"Decoder processor number of channels ({self.decoder_processor.num_channels}) must match the model "
+                f"width num_channels ({self.latent_aggregator.hidden_dim})."
             )
             raise ValueError(msg)
+
+        self._build_latent_projections(model_config.get("latent_channels"))
 
         if model_config.get("identity_init_processors", True):
             zero_init_residual_branches(self.processor)
             zero_init_residual_branches(self.decoder_processor)
 
         LOGGER.info(
-            "%s | encoder-side processor %s, decoder-side processor %s",
+            "%s | encoder-side processor %s, decoder-side processor %s, latent %d channels per hidden node "
+            "(model width %d)",
             type(self).__name__,
             type(self.processor).__name__,
             type(self.decoder_processor).__name__,
+            self.latent_channels,
+            self.latent_aggregator.hidden_dim,
         )
+
+    def _build_latent_projections(self, latent_channels: Optional[int]) -> None:
+        """``to_latent`` / ``from_latent`` between the model width and ``latent_channels`` (identity if unset)."""
+        width = self.latent_aggregator.hidden_dim
+        if latent_channels is None:
+            self.latent_channels = width
+            self.to_latent = nn.Identity()
+            self.from_latent = nn.Identity()
+            return
+        latent_channels = int(latent_channels)
+        if latent_channels < 1:
+            msg = f"model.latent_channels must be a positive integer, got {latent_channels}."
+            raise ValueError(msg)
+        self.latent_channels = latent_channels
+        self.to_latent = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, latent_channels))
+        self.from_latent = nn.Linear(latent_channels, width)
+
+    def _encode(self, x: dict[str, Tensor], **kwargs) -> tuple[Tensor, ShardSizes, dict, dict]:
+        """Encoder mappers and processor, then ``to_latent``: the returned latent state is z."""
+        x_latent, shard_sizes_hidden, x_data_latent_dict, x_skip_dict = super()._encode(x, **kwargs)
+        return self.to_latent(x_latent), shard_sizes_hidden, x_data_latent_dict, x_skip_dict
 
     def _run_decoder_processor(
         self,
@@ -169,9 +203,12 @@ class AnemoiModelLatentProcessorAutoEncoder(AnemoiModelEncProcDec):
         model_comm_group: Optional[ProcessGroup],
         **kwargs,
     ) -> dict[str, Tensor]:
-        """Run the decoder-side processor on the latent state, then the decoder mappers."""
+        """Run ``from_latent`` and the decoder-side processor on z, then the decoder mappers."""
+        if x_latent.shape[-1] != self.latent_channels:
+            msg = f"Expected a latent state with {self.latent_channels} channels, got {x_latent.shape[-1]}."
+            raise ValueError(msg)
         x_latent = self._run_decoder_processor(
-            x_latent,
+            self.from_latent(x_latent),
             batch_size=batch_size,
             shard_sizes_hidden=shard_sizes_hidden,
             model_comm_group=model_comm_group,

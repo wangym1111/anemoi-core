@@ -246,10 +246,17 @@ class TestGNNBackwardMapper(TestGNNBaseMapper):
             f"x_src.shape ({x_src.shape}) != torch.Size"
             f"([self.NUM_SRC_NODES, in_channels_src]) ({torch.Size([self.NUM_SRC_NODES, mapper_init.in_channels_src])})"
         )
-        assert x_dst.shape == torch.Size([self.NUM_DST_NODES, mapper_init.in_channels_dst]), (
+        # in_channels_dst != num_channels: the destination features are embedded to num_channels
+        assert x_dst.shape == torch.Size([self.NUM_DST_NODES, mapper_init.num_channels]), (
             f"x_dst.shape ({x_dst.shape}) != torch.Size"
-            f"([self.NUM_DST_NODES, in_channels_dst]) ({torch.Size([self.NUM_DST_NODES, mapper_init.in_channels_dst])})"
+            f"([self.NUM_DST_NODES, num_channels]) ({torch.Size([self.NUM_DST_NODES, mapper_init.num_channels])})"
         )
+
+    def test_destination_features_of_num_channels_are_not_embedded(self, mapper_init, graph_provider):
+        config = asdict(mapper_init) | {"in_channels_dst": mapper_init.num_channels, "edge_dim": graph_provider.edge_dim}
+        mapper = GNNBackwardMapper(**config)
+        assert isinstance(mapper.emb_nodes_dst, nn.Identity)
+        assert not any("emb_nodes_dst" in key for key in mapper.state_dict())
 
     def test_post_process(self, mapper, mapper_init):
         x_dst = torch.rand(
@@ -273,7 +280,7 @@ class TestGNNBackwardMapper(TestGNNBaseMapper):
         device = next(mapper.parameters()).device
         x = (
             torch.rand(self.NUM_SRC_NODES, mapper_init.num_channels, device=device),
-            torch.rand(self.NUM_DST_NODES, mapper_init.num_channels, device=device),
+            torch.rand(self.NUM_DST_NODES, mapper_init.in_channels_dst, device=device),
         )
 
         edge_attr, edge_index, _ = graph_provider.get_edges(batch_size=batch_size)
@@ -306,7 +313,7 @@ class TestGNNBackwardMapper(TestGNNBaseMapper):
         shard_info = BipartiteGraphShardInfo(src_nodes=[self.NUM_SRC_NODES], dst_nodes=[self.NUM_DST_NODES], edges=None)
         x = (
             torch.rand(self.NUM_SRC_NODES, mapper_init.num_channels, device=device),
-            torch.rand(self.NUM_DST_NODES, mapper_init.num_channels, device=device),
+            torch.rand(self.NUM_DST_NODES, mapper_init.in_channels_dst, device=device),
         )
         edge_attr, edge_index, _ = graph_provider.get_edges(batch_size=batch_size, shard_edges=False)
         called = {}
