@@ -1,6 +1,10 @@
 ---
 # Limited-area autoencoder graph, adapted from limited_area.yaml for a regional
 # dataset without a cutout: no boundary forcing, every data node is encoded and decoded.
+#
+# NOT RECOMMENDED for reconstruction on a 3 km grid: at resolution 6 (~110 km spacing) the
+# default max_num_neighbours (64) encodes only ~5 % of the grid points, and the ~70 hidden
+# nodes are too few. Use autoencoder_gnn_transformer_mesh9 or autoencoder_gridconv_4x.
 overwrite: True
 
 nodes:

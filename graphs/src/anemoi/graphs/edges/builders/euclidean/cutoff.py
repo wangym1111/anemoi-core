@@ -108,6 +108,39 @@ class BaseCutOffEdges(BaseDistanceEdgeBuilders):
         """Prepare keyword arguments for computing edge index."""
         return {"max_num_neighbours": self.max_num_neighbours}
 
+    def compute_edge_index_from_coords(
+        self, source_coords: torch.Tensor, target_coords: torch.Tensor, skip_flip: bool = False, **kwargs
+    ) -> torch.Tensor:
+        """Compute the edge index and warn if the neighbour cap leaves nodes without any edge."""
+        edge_index = super().compute_edge_index_from_coords(source_coords, target_coords, skip_flip=skip_flip, **kwargs)
+        # The search caps the neighbours of each `target_coords` node, which is row 0 when not flipped.
+        capped_nodes, neighbours = edge_index if skip_flip else edge_index.flip(0)
+        self._warn_if_cap_disconnects_nodes(capped_nodes, neighbours, num_neighbour_nodes=source_coords.shape[0])
+        return edge_index
+
+    def _warn_if_cap_disconnects_nodes(
+        self, capped_nodes: torch.Tensor, neighbours: torch.Tensor, num_neighbour_nodes: int
+    ) -> None:
+        """Warn when some nodes reach ``max_num_neighbours`` and some candidate neighbours have no edge."""
+        if capped_nodes.numel() == 0:
+            return
+        num_at_cap = int((torch.bincount(capped_nodes) >= self.max_num_neighbours).sum())
+        num_unconnected = num_neighbour_nodes - int(torch.unique(neighbours).numel())
+        if num_at_cap == 0 or num_unconnected == 0:
+            return
+        LOGGER.warning(
+            "%s between %s and %s: %d nodes reach max_num_neighbours=%d and %d of %d nodes (%.1f%%) have no edge. "
+            "Increase max_num_neighbours if these nodes should be connected.",
+            self.__class__.__name__,
+            self.source_name,
+            self.target_name,
+            num_at_cap,
+            self.max_num_neighbours,
+            num_unconnected,
+            num_neighbour_nodes,
+            100.0 * num_unconnected / num_neighbour_nodes,
+        )
+
     def _compute_edge_index_pyg(
         self,
         source_coords: torch.Tensor,

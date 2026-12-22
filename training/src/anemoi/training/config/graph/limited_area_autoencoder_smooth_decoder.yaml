@@ -39,6 +39,9 @@ edges:
   edge_builders:
   - _target_: anemoi.graphs.edges.CutOffEdges # options: KNNEdges, CutOffEdges
     cutoff_factor: 0.6 # only for cutoff method
+    # Keep the neighbour cap of the checkpoint (default 64 if it was not set): the encoder is
+    # frozen and its trainable edge features have one row per edge. With 64, ~21 % of the grid
+    # points are never encoded, which retraining the decoder cannot repair.
     source_mask_attr_name: null
     target_mask_attr_name: null
   attributes: ${graph.attributes.edges}

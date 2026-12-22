@@ -79,7 +79,8 @@ graph:
     target_name: "hidden"
     edge_builders:
     - _target_: anemoi.graphs.edges.CutOffEdges
-      cutoff_factor: 0.6
+      cutoff_factor: 0.7 # ~22 km; 0.6 misses a few grid points
+      max_num_neighbours: 256 # up to ~180 grid points are in range; the default (64) leaves ~21 % never encoded
       source_mask_attr_name: null
       target_mask_attr_name: null
     attributes: ${graph.attributes.edges}

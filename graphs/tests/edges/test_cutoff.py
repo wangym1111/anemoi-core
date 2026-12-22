@@ -7,7 +7,10 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import logging
+
 import pytest
+import torch
 from torch_geometric.data import HeteroData
 
 from anemoi.graphs.edges import CutOffEdges
@@ -64,3 +67,32 @@ def test_fail_init_invalid_cutoff_distance_km(edge_builder, cutoff_distance_km):
     """Test CutOffEdges initialization with invalid cutoff_distance_km."""
     with pytest.raises(AssertionError):
         edge_builder("test_nodes1", "test_nodes2", cutoff_distance_km=cutoff_distance_km)
+
+
+@pytest.fixture
+def graph_dense_to_sparse() -> HeteroData:
+    """10 x 10 points ~3 km apart ("dense") around a single node ("sparse")."""
+    offsets = (torch.arange(10, dtype=torch.float64) - 4.5) * 3.0 / 6371.0
+    lat, lon = torch.meshgrid(offsets, offsets, indexing="ij")
+    graph = HeteroData()
+    graph["dense"].x = torch.stack([lat.flatten(), lon.flatten()], dim=-1)
+    graph["sparse"].x = torch.zeros(1, 2, dtype=torch.float64)
+    return graph
+
+
+@pytest.mark.parametrize(
+    ("edge_builder", "source", "target", "dense_row"),
+    [(CutOffEdges, "dense", "sparse", 0), (ReversedCutOffEdges, "sparse", "dense", 1)],
+)
+@pytest.mark.parametrize(("max_num_neighbours", "num_connected"), [(64, 64), (256, 100)])
+def test_warns_when_cap_disconnects_nodes(
+    edge_builder, source, target, dense_row, max_num_neighbours, num_connected, graph_dense_to_sparse, caplog
+):
+    """The neighbour cap must not silently leave nodes without edges."""
+    builder = edge_builder(source, target, cutoff_distance_km=25.0, max_num_neighbours=max_num_neighbours)
+    with caplog.at_level(logging.WARNING, logger="anemoi.graphs.edges.builders.euclidean.cutoff"):
+        graph = builder.update_graph(graph_dense_to_sparse)
+
+    edge_index = graph[(source, "to", target)].edge_index
+    assert edge_index[dense_row].unique().numel() == num_connected
+    assert ("have no edge" in caplog.text) == (num_connected < 100)

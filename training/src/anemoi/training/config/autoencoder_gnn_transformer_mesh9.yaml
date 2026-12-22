@@ -1,0 +1,70 @@
+# GNN + transformer autoencoder on a finer hidden mesh with a larger latent state.
+#
+# Same model as autoencoder_gnn_transformer.yaml, with the hidden mesh one refinement level
+# finer (~13.8 km instead of ~27.6 km) and 64 latent channels:
+#   latent z: ~4500 nodes x 64 channels, ~104x smaller than ~336 variables on 300 x 300 points
+#   (the mesh 8 x 32 channels default is ~835x smaller).
+# All edge lengths are halved with the mesh spacing, so the decoder is also more local:
+#   decoder reach from one latent node <= 2 x 30 km + 28 km (decoder edges) = 88 km
+# The graph differs from mesh 8: use a new graph file.
+#
+# Usage:
+#   anemoi-training train --config-name=autoencoder_gnn_transformer_mesh9
+defaults:
+- autoencoder_gnn_transformer
+- _self_
+
+model:
+  latent_channels: 64
+
+graph:
+  nodes:
+    hidden:
+      node_builder:
+        resolution: 9 # icosahedral refinement level (~13.8 km spacing)
+        margin_radius_km: 8 # below the encoder radius (~9.4 km), so every hidden node receives data
+
+  # A list replaces the inherited one, so all three edge sets are given.
+  edges:
+  # Encoder: data -> hidden
+  - source_name: "data"
+    target_name: "hidden"
+    edge_builders:
+    - _target_: anemoi.graphs.edges.CutOffEdges
+      cutoff_factor: 0.6
+      max_num_neighbours: 256 # at most ~33 grid points are in range
+      source_mask_attr_name: null
+      target_mask_attr_name: null
+    attributes: ${graph.attributes.edges}
+  # Both transformers: hidden -> hidden, short range only (not MultiScaleEdges over all
+  # refinement levels, which would link the whole domain in one layer)
+  - source_name: "hidden"
+    target_name: "hidden"
+    edge_builders:
+    - _target_: anemoi.graphs.edges.CutOffEdges
+      cutoff_distance_km: 30.0 # ~2.2 x mesh spacing: 16-17 neighbours + self
+      max_num_neighbours: 32
+      source_mask_attr_name: null
+      target_mask_attr_name: null
+    attributes: ${graph.attributes.edges}
+  # Decoder: hidden -> data, overlapping neighbourhoods with a Gaussian distance taper
+  # (each grid point sees all hidden nodes within ~2 mesh spacings; no mesh seams)
+  - source_name: "hidden"
+    target_name: "data"
+    edge_builders:
+    - _target_: anemoi.graphs.edges.CutOffEdges
+      cutoff_distance_km: 28.0 # ~2 x mesh spacing, ~14 hidden nodes per grid point
+      max_num_neighbours: 32
+      source_mask_attr_name: null
+      target_mask_attr_name: null
+    attributes:
+      edge_length:
+        _target_: anemoi.graphs.edges.attributes.EdgeLength
+        norm: unit-std
+      edge_dirs:
+        _target_: anemoi.graphs.edges.attributes.EdgeDirection
+        norm: unit-std
+      gauss_weight:
+        _target_: anemoi.graphs.edges.attributes.GaussianDistanceWeights
+        sigma: 0.0013 # radians (~8.3 km = 0.6 x mesh spacing)
+        norm: l1 # sums to 1 over each grid point's neighbours

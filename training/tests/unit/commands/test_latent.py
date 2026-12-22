@@ -7,11 +7,14 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
 from anemoi.training.commands.latent import _batched
 from anemoi.training.commands.latent import _default_dataset_name
+from anemoi.training.commands.latent import _model_output_variables
 from anemoi.training.commands.latent import _model_variable_indices
 from anemoi.training.commands.latent import _read_anemoi_batch
 from anemoi.training.commands.latent import _sample_indices
@@ -108,3 +111,10 @@ def test_read_anemoi_batch_selects_variables() -> None:
 
     assert tuple(batch.shape) == (2, 1, 3, 2)
     np.testing.assert_array_equal(batch[:, 0].numpy(), np.moveaxis(data[0:2, [3, 1], 0, :], 1, 2))
+
+
+def test_model_output_variables_follow_output_order() -> None:
+    output = SimpleNamespace(name_to_index={"b": 1, "a": 0, "c": 2})
+    model = SimpleNamespace(data_indices={"data": SimpleNamespace(model=SimpleNamespace(output=output))})
+
+    assert _model_output_variables(model, "data") == ["a", "b", "c"]

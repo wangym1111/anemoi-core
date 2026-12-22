@@ -1,0 +1,18 @@
+# Convolutional autoencoder with 4x downsampling and a larger latent state.
+#
+# Everything else is as in autoencoder_gridconv.yaml. Latent state on a 300 x 300 grid:
+#   75 x 75 cells (~12 km) x 64 channels, ~84x smaller than ~336 variables
+#   (the 8x, 16-channel default is ~1300x smaller).
+# The first level has 128 channels: with the default 32, the ~336 input variables would
+# already be squeezed before any downsampling.
+#
+# Usage:
+#   anemoi-training train --config-name=autoencoder_gridconv_4x
+defaults:
+- autoencoder_gridconv
+- _self_
+
+model:
+  grid_conv:
+    channels: [128, 256, 512]
+    latent_channels: 64

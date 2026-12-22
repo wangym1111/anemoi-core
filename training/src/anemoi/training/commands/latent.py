@@ -266,6 +266,7 @@ def decode_latent(
                 chunks=chunks,
                 dtype=reconstruction.dtype,
             )
+            root.attrs["variables"] = _model_output_variables(model, dataset_name)
             root.attrs["reconstruction_shape"] = tuple(int(v) for v in reconstruction_array.shape)
             reconstruction_array.attrs["_ARRAY_DIMENSIONS"] = ["sample", "variable", "grid"]
 
@@ -410,6 +411,12 @@ def _model_variable_indices(model: torch.nn.Module, dataset_name: str, data: Any
         len(dataset_variables),
     )
     return [position[name] for name in model_variables]
+
+
+def _model_output_variables(model: torch.nn.Module, dataset_name: str) -> list[str]:
+    """Return the names of the decoded variables, in the order of the reconstruction."""
+    name_to_index = model.data_indices[dataset_name].model.output.name_to_index
+    return sorted(name_to_index, key=name_to_index.get)
 
 
 def _read_anemoi_batch(
