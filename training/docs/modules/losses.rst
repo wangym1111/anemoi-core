@@ -30,6 +30,9 @@ The following loss functions are available by default:
 -  ``MAELoss``: mean-absolute-error.
 -  ``HuberLoss``: Huber loss.
 -  ``LogCoshLoss``: log-cosh loss.
+-  ``GradientLoss``: error of the horizontal gradients on a regular grid,
+   to be combined with a pointwise loss (see the
+   ``mse_gradient_combined`` training loss config).
 -  ``CombinedLoss``: Combined component weighted loss.
 
 All the above losses by default are averaged across the grid nodes,

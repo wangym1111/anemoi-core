@@ -359,6 +359,20 @@ class HaarWaveletLossSchema(BaseLossSchema):
     "Numerical floor for the AMSE amplitude and coherence terms."
 
 
+class GradientLossSchema(BaseLossSchema):
+    """Schema for the spatial gradient loss on a regular grid."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    target_: Literal["anemoi.training.losses.GradientLoss"] = Field(..., alias="_target_")
+    x_dim: int = Field(ge=2)
+    "Size of the regular-grid x dimension."
+    y_dim: int = Field(ge=2)
+    "Size of the regular-grid y dimension."
+    p: Literal[1, 2] = 2
+    "Exponent of the gradient error."
+
+
 class GraphLossMatrixSchema(BaseModel):
     """One graph-backed smoothing matrix definition for multiscale loss."""
 
@@ -477,7 +491,7 @@ class TimeAggregateLossWrapperSchema(BaseModel):
     target_: Literal["anemoi.training.losses.aggregate.TimeAggregateLossWrapper"] = Field(..., alias="_target_")
     time_aggregation_types: list[Literal["diff", "mean", "min", "max"]] = Field(min_length=1)
     "Time aggregation operations to apply over the time dimension before computing the loss."
-    loss_fn: HaarWaveletLossSchema | BaseLossSchema | CRPSSchema
+    loss_fn: HaarWaveletLossSchema | GradientLossSchema | BaseLossSchema | CRPSSchema
     "Inner loss function applied to each time-aggregated output."
     scalers: list[str] | None = None
     "Scalers to apply to the wrapped loss (delegated to inner loss_fn)."
@@ -660,6 +674,7 @@ _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.SpectralAMSELoss": "spectral",
     "anemoi.training.losses.HuberLoss": "huber",
     "anemoi.training.losses.HaarWaveletLoss": "haar_wavelet",
+    "anemoi.training.losses.GradientLoss": "gradient",
     "anemoi.training.losses.aggregate.TimeAggregateLossWrapper": "time_aggregate",
 }
 
@@ -688,6 +703,7 @@ class CombinedLossSchema(BaseLossSchema):
             | Annotated[HuberLossSchema, Tag("huber")]
             | Annotated[CRPSSchema, Tag("crps")]
             | Annotated[HaarWaveletLossSchema, Tag("haar_wavelet")]
+            | Annotated[GradientLossSchema, Tag("gradient")]
             | Annotated[GraphEnergyScoreLossSchema, Tag("graph_energy_score")]
             | Annotated[EnergyScoreLossSchema, Tag("energy_score")]
             | Annotated[GraphVariogramScoreLossSchema, Tag("graph_variogram_score")]
@@ -749,6 +765,7 @@ LossSchemas = Annotated[
     | Annotated[CombinedLossSchema, Tag("combined")]
     | Annotated[CRPSSchema, Tag("crps")]
     | Annotated[HaarWaveletLossSchema, Tag("haar_wavelet")]
+    | Annotated[GradientLossSchema, Tag("gradient")]
     | Annotated[GraphEnergyScoreLossSchema, Tag("graph_energy_score")]
     | Annotated[EnergyScoreLossSchema, Tag("energy_score")]
     | Annotated[GraphVariogramScoreLossSchema, Tag("graph_variogram_score")]

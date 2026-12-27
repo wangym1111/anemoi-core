@@ -1,0 +1,26 @@
+# Grid-space MSE plus the squared error of the horizontal gradients, which gives
+# small-scale structure more weight. The MSE term is needed because the gradient term
+# does not see a constant offset.
+#
+# On a 3 km grid the gradient term (p: 2) weights the squared error of a wave by
+# 4 at 6 km, 1 at 18 km and 0.14 at 50 km wavelength, relative to the MSE.
+# Start with a gradient weight of 1 and increase it while watching for grid-scale noise.
+#
+# Usage: select it in the defaults list of the main config, after "training":
+#   - override training/training_loss: mse_gradient_combined
+datasets:
+  data:
+    _target_: anemoi.training.losses.combined.CombinedLoss
+    ignore_nans: False
+    loss_weights: [1.0, 1.0]
+    losses:
+      - _target_: anemoi.training.losses.MSELoss
+        scalers: ['pressure_level', 'general_variable', 'nan_mask_weights', 'node_weights', 'time_steps']
+        ignore_nans: False
+      - _target_: anemoi.training.losses.GradientLoss
+        # Set these to the regular grid shape matching the flattened grid dimension.
+        x_dim: 300
+        y_dim: 300
+        p: 2  # 1 is less dominated by a few sharp gradients
+        scalers: ['pressure_level', 'general_variable', 'nan_mask_weights', 'node_weights', 'time_steps']
+        ignore_nans: False

@@ -8,13 +8,16 @@
 # nor does it submit to any jurisdiction.
 
 import pytest
+from pydantic import TypeAdapter
 from pydantic import ValidationError
 
 from anemoi.training.schemas.training import BaseDDPStrategySchema
 from anemoi.training.schemas.training import BaseTrainingSchema
 from anemoi.training.schemas.training import CheckpointPipelineSchema
 from anemoi.training.schemas.training import CombinedLossSchema
+from anemoi.training.schemas.training import GradientLossSchema
 from anemoi.training.schemas.training import HaarWaveletLossSchema
+from anemoi.training.schemas.training import LossSchemas
 from anemoi.training.schemas.training import MultiscaleConfigDiskSchema
 from anemoi.training.schemas.training import MultiscaleConfigOnTheFlySchema
 from anemoi.training.schemas.training import MultiScaleLossSchema
@@ -143,6 +146,43 @@ def test_haar_wavelet_loss_schema_rejects_invalid_mode() -> None:
             scalers=[],
             normalization="invalid",
         )
+
+
+_GRADIENT_LOSS_CFG = {
+    "_target_": "anemoi.training.losses.GradientLoss",
+    "x_dim": 300,
+    "y_dim": 200,
+    "scalers": ["node_weights"],
+}
+
+
+def test_gradient_loss_schema_valid() -> None:
+    assert GradientLossSchema(**_GRADIENT_LOSS_CFG).p == 2
+    assert GradientLossSchema(**_GRADIENT_LOSS_CFG, p=1).p == 1
+
+
+@pytest.mark.parametrize("override", [{"p": 3}, {"x_dim": 1}, {"y_dim": None}, {"unknown_option": 1}])
+def test_gradient_loss_schema_rejects_invalid_options(override: dict) -> None:
+    with pytest.raises(ValidationError):
+        GradientLossSchema(**{**_GRADIENT_LOSS_CFG, **override})
+
+
+@pytest.mark.parametrize("override", [{}, {"p": 3}])
+def test_gradient_loss_is_validated_by_loss_schemas(override: dict) -> None:
+    """The gradient options are checked on its own, in a CombinedLoss and in a time aggregation."""
+    loss_cfg = {**_GRADIENT_LOSS_CFG, **override}
+    combined_cfg = {"_target_": "anemoi.training.losses.combined.CombinedLoss", "losses": [loss_cfg]}
+    validators = [
+        lambda: TypeAdapter(LossSchemas).validate_python(loss_cfg),
+        lambda: CombinedLossSchema(**combined_cfg).losses[0],
+        lambda: TimeAggregateLossWrapperSchema(**{**_TIME_AGG_CFG, "loss_fn": loss_cfg}).loss_fn,
+    ]
+    for validate in validators:
+        if override:
+            with pytest.raises(ValidationError):
+                validate()
+        else:
+            assert isinstance(validate(), GradientLossSchema)
 
 
 def test_optimizer_schema_allows_extra_keys() -> None:

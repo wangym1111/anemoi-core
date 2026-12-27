@@ -11,6 +11,7 @@ from .aggregate import TimeAggregateLossWrapper
 from .combined import CombinedLoss
 from .haar_wavelet import HaarWaveletLoss
 from .energy_score import EnergyScoreLoss
+from .gradient import GradientLoss
 from .graph_edge_crps import GraphEdgeCRPSLoss
 from .graph_edge_energy_score import GraphEdgeEnergyScoreLoss
 from .graph_energy_score import GraphEnergyScoreLoss
@@ -37,6 +38,7 @@ __all__ = [
     "CombinedLoss",
     "EnergyScoreLoss",
     "FourierCorrelationLoss",
+    "GradientLoss",
     "HaarWaveletLoss",
     "GraphEdgeCRPSLoss",
     "GraphEdgeEnergyScoreLoss",
