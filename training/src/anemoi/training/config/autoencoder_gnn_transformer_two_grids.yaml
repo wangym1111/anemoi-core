@@ -3,7 +3,8 @@
 #
 #   encoder: data --GNN--> fine mesh --transformer x 4--> h --+--> z_fine   (broad patterns removed)
 #                                                             +--> average onto the coarse mesh --> z_coarse
-#   decoder: z_fine (broad patterns removed) + z_coarse spread smoothly over the fine mesh
+#   decoder: z_coarse --transformer x 2 on the coarse mesh--> spread smoothly over the fine mesh --+
+#            z_fine (broad patterns removed) ----------------------------------------------------(+)
 #            --transformer x 2--> fine mesh --GNN--> data
 #
 # The fine mesh is the one of autoencoder_gnn_transformer_mesh9.yaml (~13.8 km, ~4500 nodes). The
@@ -11,16 +12,21 @@
 #   z: (~4500 fine + ~300 coarse nodes) x 64 channels, fine nodes first
 #
 # Largest distance a latent increment reaches in the decoder:
-#   coarse node: 110 km (coarse -> fine) + 2 x 30 km (transformer) + 28 km (decoder edges) = 198 km
+#   coarse node: 2 x 120 km (coarse transformer) + 110 km (coarse -> fine) + 2 x 30 km (transformer)
+#                + 28 km (decoder edges) = 438 km; each coarse layer adds 120 km
 #   fine node:    88 km, plus weak negative lobes from the filter that removes the broad patterns
-# These are limits. Before training the response to one coarse node falls to half at ~45 km and to
-# 5 % at ~90 km (to one fine node: ~20 km and ~70 km).
+# These are limits; training decides how much of them is used. All transformers start as the identity:
+# before training the response to one coarse node falls to half at ~45 km and to 5 % at ~90 km (to one
+# fine node: ~20 km and ~70 km).
 # In latent DA with a diagonal B an observation therefore changes a wide, smooth area through the
 # coarse nodes and the detail around it through the fine nodes. How much of each is set by the
 # latent standard deviations, which have to be estimated for each grid separately.
 #
-# To spread further, use resolution 6 (~110 km spacing) for hidden_coarse and double the two
-# cutoffs, the two sigmas and the margin of the coarse mesh.
+# In a small synthetic test two coarse layers improved the reconstruction but did not widen the
+# increment: a reconstruction loss does not ask for more spreading. To spread observations further in
+# latent-3dvar use --latent-static-length-km, which needs no retraining. For a wider increment from the
+# decoder itself, use resolution 6 (~110 km spacing) for hidden_coarse and double its three cutoffs,
+# the two sigmas and the margin. coarse_latent.decoder_processor: null removes the coarse layers (198 km).
 #
 # The graph differs from the single-grid ones: use a new graph file.
 #
@@ -39,6 +45,24 @@ model:
     nodes_name: "hidden_coarse"
     weight_attribute: "gauss_weight" # averaging weights between the two grids
     filter_fine: True # False: nothing makes the model use the coarse grid
+    # Transformer on the coarse mesh of the decoder, before it is spread over the fine mesh
+    decoder_processor:
+      _target_: anemoi.models.layers.processor.GraphTransformerProcessor
+      num_channels: ${model.num_channels}
+      num_layers: 2 # each layer adds 120 km to the reach of a coarse node
+      num_chunks: 1
+      num_heads: 16
+      mlp_hidden_ratio: 4
+      mlp_implementation: mlp
+      qk_norm: False
+      trainable_size: 0
+      sub_graph_edge_attributes: [ edge_length, edge_dirs ]
+      cpu_offload: ${model.cpu_offload}
+      gradient_checkpointing: True
+      layer_kernels: ${model.layer_kernels}
+      shard_strategy: "edges"
+      graph_attention_backend: "triton" # "pyg" on machines without triton
+      edge_pre_mlp: False
 
   # No location-specific trainable features: a latent channel then means the same at every node,
   # and the fine grid cannot hide broad patterns in node-dependent codes.
@@ -61,7 +85,7 @@ graph:
         mask_attr_name: null
         margin_radius_km: 30 # below the fine -> coarse cutoff, so every coarse node receives fine nodes
 
-  # A list replaces the inherited one, so all five edge sets are given.
+  # A list replaces the inherited one, so all six edge sets are given.
   edges:
   # Encoder: data -> hidden
   - source_name: "data"
@@ -133,3 +157,14 @@ graph:
         _target_: anemoi.graphs.edges.attributes.GaussianDistanceWeights
         sigma: 0.0052 # radians (~33 km = 0.6 x coarse spacing); sets the width of a coarse increment
         norm: l1
+
+  # Coarse transformer of the decoder: coarse -> coarse
+  - source_name: "hidden_coarse"
+    target_name: "hidden_coarse"
+    edge_builders:
+    - _target_: anemoi.graphs.edges.CutOffEdges
+      cutoff_distance_km: 120.0 # ~2.2 x coarse spacing, like the fine mesh: 16-17 neighbours + self
+      max_num_neighbours: 32
+      source_mask_attr_name: null
+      target_mask_attr_name: null
+    attributes: ${graph.attributes.edges}

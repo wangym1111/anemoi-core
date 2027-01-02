@@ -14,8 +14,8 @@
     encoder: data --mapper--> fine --processor--> h --+--> to_latent ------------> [I - P] --> z_fine
                                                       +--R--> to_latent_coarse --------------> z_coarse
 
-    decoder: z_fine ---> [I - P] --> from_latent ----(+)--> decoder_processor --mapper--> data
-             z_coarse -> from_latent_coarse --U-------^
+    decoder: z_fine ---> [I - P] --> from_latent ------------------------(+)--> decoder_processor --mapper--> data
+             z_coarse -> from_latent_coarse --[coarse processor]--> U ----^
 
 ``R`` (fine -> coarse) and ``U`` (coarse -> fine) are fixed Gaussian-weighted averages along two
 edge sets of the graph, with weights that sum to 1 for every receiving node. ``P = U R`` keeps what
@@ -29,6 +29,11 @@ changes a wide, smooth area (the footprint of ``U``); changing one fine node cha
 around it. The filter in the decoder makes this hold for increments too: a uniform ``z_fine``
 increment decodes to nothing. ``I - P`` is a soft separation: scales near the coarse spacing are
 shared by both grids, and the increment of a fine node has weak negative lobes as wide as ``R`` and ``U``.
+
+The optional coarse processor (``model.coarse_latent.decoder_processor``) runs on the coarse -> coarse
+edges before ``U``. Each ``GraphTransformerProcessor`` layer moves the influence of a coarse node one
+coarse edge further, several times the distance of a layer on the fine grid. That is the largest
+possible reach; training decides how much of it is used. The fine latent state does not pass through it.
 
 ``z`` is one tensor ``batch x (fine nodes + coarse nodes) x latent_channels``, fine nodes first, so
 ``encode_latent`` / ``decode_latent`` work as for a single grid. ``latent_grid_sizes`` gives the
@@ -50,6 +55,7 @@ from anemoi.models.distributed.graph import shard_tensor
 from anemoi.models.distributed.shapes import DatasetShardSizes
 from anemoi.models.distributed.shapes import ShardSizes
 from anemoi.models.models.latent_processor_autoencoder import AnemoiModelLatentProcessorAutoEncoder
+from anemoi.models.models.latent_processor_autoencoder import zero_init_residual_branches
 from anemoi.utils.config import DotDict
 
 LOGGER = logging.getLogger(__name__)
@@ -82,7 +88,7 @@ class WeightedAverage(nn.Module):
             msg = f"Edge attribute '{weight_attribute}' must have one value per edge."
             raise ValueError(msg)
         if (weight < 0).any():
-            msg = f"Edge attribute '{weight_attribute}' of {src} -> {dst} has negative values; averaging weights are needed."
+            msg = f"Edge attribute '{weight_attribute}' of {src} -> {dst} has negative values, not averaging weights."
             raise ValueError(msg)
 
         total = torch.zeros(self.num_dst, dtype=weight.dtype).index_add_(0, edge_index[1].cpu(), weight.cpu())
@@ -116,6 +122,10 @@ class AnemoiModelTwoGridAutoEncoder(AnemoiModelLatentProcessorAutoEncoder):
     * ``weight_attribute``: averaging weights of the fine -> coarse and coarse -> fine edges
       (e.g. ``GaussianDistanceWeights``).
     * ``filter_fine``: remove the broad patterns from the fine latent state (``I - P``), default True.
+    * ``decoder_processor``: processor on the coarse grid of the decoder (same options as
+      ``model.decoder_processor``), default None. It needs coarse -> coarse edges. With
+      ``model.identity_init_processors`` it starts as the identity, so the weights of a model trained
+      without it can be loaded (``strict=False``) and decode the same fields at first.
 
     Both grids have ``model.latent_channels`` channels.
     """
@@ -141,9 +151,13 @@ class AnemoiModelTwoGridAutoEncoder(AnemoiModelLatentProcessorAutoEncoder):
         self.coarse_to_fine = WeightedAverage(self._graph_data, self._graph_name_coarse, fine, weight_attribute)
         self.num_fine, self.num_coarse = self.fine_to_coarse.num_src, self.fine_to_coarse.num_dst
         self.register_buffer("coarse_latlons", self._graph_data[self._graph_name_coarse].x.clone(), persistent=False)
+        self._build_coarse_processor(
+            coarse.get("decoder_processor"), identity_init=model_config.get("identity_init_processors", True)
+        )
 
         LOGGER.info(
-            "%s | latent grids: %s %d nodes + %s %d nodes, %d channels each; broad patterns %s the fine latent state",
+            "%s | latent grids: %s %d nodes + %s %d nodes, %d channels each; broad patterns %s the fine latent state; "
+            "coarse decoder processor: %s",
             type(self).__name__,
             fine,
             self.num_fine,
@@ -151,7 +165,26 @@ class AnemoiModelTwoGridAutoEncoder(AnemoiModelLatentProcessorAutoEncoder):
             self.num_coarse,
             self.latent_channels,
             "removed from" if self.filter_fine else "allowed in",
+            "none" if self.coarse_decoder_processor is None else type(self.coarse_decoder_processor).__name__,
         )
+
+    def _build_coarse_processor(self, config: Optional[DotDict], identity_init: bool) -> None:
+        self.coarse_decoder_processor = self.coarse_decoder_processor_graph_provider = None
+        if config is None:
+            return
+        name = self._graph_name_coarse
+        uses_edges = str(config.get("_target_")).rsplit(".", 1)[-1] in ("GraphTransformerProcessor", "GNNProcessor")
+        if uses_edges and (name, "to", name) not in self._graph_data.edge_types:
+            msg = (
+                f"The graph has no {name} -> {name} edges, needed by model.coarse_latent.decoder_processor. "
+                "Add them to graph.edges and use a new graph file, or set the processor to null."
+            )
+            raise ValueError(msg)
+        self.coarse_decoder_processor_graph_provider, self.coarse_decoder_processor = self._build_processor(
+            config, name, "Coarse decoder processor"
+        )
+        if identity_init:
+            zero_init_residual_branches(self.coarse_decoder_processor)
 
     def _build_latent_projections(self, latent_channels: Optional[int]) -> None:
         super()._build_latent_projections(latent_channels)
@@ -241,6 +274,16 @@ class AnemoiModelTwoGridAutoEncoder(AnemoiModelLatentProcessorAutoEncoder):
         z_fine, z_coarse = z[:, :num_fine].flatten(0, 1), z[:, num_fine:].flatten(0, 1)
         fine = self.from_latent(self._remove_broad(z_fine, batch_size, model_comm_group))
         coarse = self.from_latent_coarse(z_coarse)
+        processor = getattr(self, "coarse_decoder_processor", None)  # absent in models pickled before it existed
+        if processor is not None:
+            coarse = self._run_processor(
+                processor,
+                self.coarse_decoder_processor_graph_provider,
+                coarse,
+                batch_size=batch_size,
+                shard_sizes=self._shard_sizes(self.num_coarse, batch_size, model_comm_group),
+                model_comm_group=model_comm_group,
+            )
         return fine + self._average(self.coarse_to_fine, coarse, batch_size, model_comm_group)
 
     def _decode(

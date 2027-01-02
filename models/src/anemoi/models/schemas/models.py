@@ -509,6 +509,8 @@ class CoarseLatentSchema(BaseModel):
     "Edge attribute with the averaging weights between the two grids (e.g. GaussianDistanceWeights)."
     filter_fine: bool = Field(default=True)
     "Remove the broad patterns from the fine latent state, so that the coarse grid has to hold them."
+    decoder_processor: Optional[ProcessorSchema] = Field(default=None, discriminator="target_")
+    "Processor on the coarse grid of the decoder; needs coarse -> coarse edges. None: no coarse layers."
 
 
 class TwoGridAutoEncoderSchema(LatentProcessorAutoEncoderSchema):

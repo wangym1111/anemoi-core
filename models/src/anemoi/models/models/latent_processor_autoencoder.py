@@ -50,6 +50,7 @@ from anemoi.models.distributed.shapes import GraphShardInfo
 from anemoi.models.distributed.shapes import ShardSizes
 from anemoi.models.layers.block import GraphTransformerProcessorBlock
 from anemoi.models.layers.block import TransformerProcessorBlock
+from anemoi.models.layers.graph_provider import BaseGraphProvider
 from anemoi.models.layers.graph_provider import create_graph_provider
 from anemoi.models.layers.processor import NoOpProcessor
 from anemoi.models.models.encoder_processor_decoder import AnemoiModelEncProcDec
@@ -112,26 +113,9 @@ class AnemoiModelLatentProcessorAutoEncoder(AnemoiModelEncProcDec):
             msg = f"{type(self).__name__} needs model.decoder_processor (the processor between z and the decoder)."
             raise ValueError(msg)
 
-        self.decoder_processor_graph_provider = create_graph_provider(
-            graph=self._graph_data[(self._graph_name_hidden, "to", self._graph_name_hidden)],
-            edge_attributes=decoder_processor_config.get("sub_graph_edge_attributes"),
-            src_size=self.node_attributes.num_nodes[self._graph_name_hidden],
-            dst_size=self.node_attributes.num_nodes[self._graph_name_hidden],
-            trainable_size=decoder_processor_config.get("trainable_size", 0),
+        self.decoder_processor_graph_provider, self.decoder_processor = self._build_processor(
+            decoder_processor_config, self._graph_name_hidden, "Decoder processor"
         )
-        self.decoder_processor = instantiate(
-            decoder_processor_config,
-            _recursive_=False,  # Avoids instantiation of layer_kernels here
-            edge_dim=self.decoder_processor_graph_provider.edge_dim,
-        )
-        if not isinstance(self.decoder_processor, NoOpProcessor) and (
-            self.decoder_processor.num_channels != self.latent_aggregator.hidden_dim
-        ):
-            msg = (
-                f"Decoder processor number of channels ({self.decoder_processor.num_channels}) must match the model "
-                f"width num_channels ({self.latent_aggregator.hidden_dim})."
-            )
-            raise ValueError(msg)
 
         self._build_latent_projections(model_config.get("latent_channels"))
 
@@ -148,6 +132,30 @@ class AnemoiModelLatentProcessorAutoEncoder(AnemoiModelEncProcDec):
             self.latent_channels,
             self.latent_aggregator.hidden_dim,
         )
+
+    def _build_processor(self, config: DotDict, nodes_name: str, label: str) -> tuple[BaseGraphProvider, nn.Module]:
+        """Edges ``nodes_name -> nodes_name`` and a processor of the model width on those nodes."""
+        edges, num_nodes = (nodes_name, "to", nodes_name), int(self._graph_data[nodes_name].num_nodes)
+        graph_provider = create_graph_provider(
+            graph=self._graph_data[edges] if edges in self._graph_data.edge_types else None,
+            edge_attributes=config.get("sub_graph_edge_attributes"),
+            src_size=num_nodes,
+            dst_size=num_nodes,
+            trainable_size=config.get("trainable_size", 0),
+        )
+        processor = instantiate(
+            config,
+            _recursive_=False,  # Avoids instantiation of layer_kernels here
+            edge_dim=graph_provider.edge_dim,
+        )
+        width = self.latent_aggregator.hidden_dim
+        if not isinstance(processor, NoOpProcessor) and processor.num_channels != width:
+            msg = (
+                f"{label} number of channels ({processor.num_channels}) must match the model "
+                f"width num_channels ({width})."
+            )
+            raise ValueError(msg)
+        return graph_provider, processor
 
     def _build_latent_projections(self, latent_channels: Optional[int]) -> None:
         """``to_latent`` / ``from_latent`` between the model width and ``latent_channels`` (identity if unset)."""
@@ -198,22 +206,25 @@ class AnemoiModelLatentProcessorAutoEncoder(AnemoiModelEncProcDec):
         """Latent state z -> features on the hidden nodes, the input of the decoder-side processor."""
         return self.from_latent(z)
 
-    def _run_decoder_processor(
+    def _run_processor(
         self,
+        processor: nn.Module,
+        graph_provider: BaseGraphProvider,
         x_latent: Tensor,
         *,
         batch_size: int,
-        shard_sizes_hidden: ShardSizes,
+        shard_sizes: ShardSizes,
         model_comm_group: Optional[ProcessGroup],
     ) -> Tensor:
-        edge_attr, edge_index, edge_shard_sizes = self.decoder_processor_graph_provider.get_edges(
+        """Run a decoder-side processor on node-sharded features ``(batch nodes) x channels``."""
+        edge_attr, edge_index, edge_shard_sizes = graph_provider.get_edges(
             batch_size=batch_size,
             model_comm_group=model_comm_group,
         )
-        x_proc = self.decoder_processor(
+        x_proc = processor(
             x=x_latent,
             batch_size=batch_size,
-            shard_info=GraphShardInfo(nodes=shard_sizes_hidden, edges=edge_shard_sizes),
+            shard_info=GraphShardInfo(nodes=shard_sizes, edges=edge_shard_sizes),
             edge_attr=edge_attr,
             edge_index=edge_index,
             model_comm_group=model_comm_group,
@@ -235,7 +246,9 @@ class AnemoiModelLatentProcessorAutoEncoder(AnemoiModelEncProcDec):
         if x_latent.shape[-1] != self.latent_channels:
             msg = f"Expected a latent state with {self.latent_channels} channels, got {x_latent.shape[-1]}."
             raise ValueError(msg)
-        x_latent = self._run_decoder_processor(
+        x_latent = self._run_processor(
+            self.decoder_processor,
+            self.decoder_processor_graph_provider,
             self._latent_to_hidden(
                 x_latent,
                 batch_size=batch_size,
@@ -243,7 +256,7 @@ class AnemoiModelLatentProcessorAutoEncoder(AnemoiModelEncProcDec):
                 model_comm_group=model_comm_group,
             ),
             batch_size=batch_size,
-            shard_sizes_hidden=shard_sizes_hidden,
+            shard_sizes=shard_sizes_hidden,
             model_comm_group=model_comm_group,
         )
         return super()._decode(

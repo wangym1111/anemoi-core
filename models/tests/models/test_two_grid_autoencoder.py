@@ -29,6 +29,7 @@ base = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(base)
 
 N_DATA, N_FINE, N_COARSE, LATENT = 20, 10, 4, 4
+COARSE_EDGE_KM = 75.0  # the 4 nearest coarse nodes (~58 and ~67 km), not the diagonal ones
 
 
 def _add_gauss_edges(graph: HeteroData, src: str, dst: str, cutoff_km: float, sigma_km: float) -> None:
@@ -49,6 +50,7 @@ def _graph() -> HeteroData:
     base._add_cutoff_edges(graph, "hidden", "data", 20.0)
     _add_gauss_edges(graph, "hidden", "hidden_coarse", 50.0, 30.0)
     _add_gauss_edges(graph, "hidden_coarse", "hidden", 100.0, 36.0)
+    base._add_cutoff_edges(graph, "hidden_coarse", "hidden_coarse", COARSE_EDGE_KM)
     return graph
 
 
@@ -56,6 +58,10 @@ def _config(coarse: dict | None = None, **kwargs):
     config = base._config(target="AnemoiModelTwoGridAutoEncoder", **{"latent_channels": LATENT, **kwargs})
     config.coarse_latent = {"nodes_name": "hidden_coarse", "weight_attribute": "gauss_weight", **(coarse or {})}
     return config
+
+
+def _coarse_layers(kind: str = "graph_transformer", channels: int = base.CHANNELS) -> dict:
+    return {"decoder_processor": base._processor(kind, channels)}
 
 
 def _build(config=None, graph: HeteroData | None = None) -> AnemoiModelTwoGridAutoEncoder:
@@ -154,6 +160,71 @@ def test_training_reaches_both_grids() -> None:
         assert grads and all(g is not None and torch.isfinite(g).all() for g in grads), name
         assert sum(g.abs().sum() for g in grads) > 0, name
     assert not any(k.startswith(("fine_to_coarse", "coarse_to_fine")) for k in model.state_dict())  # fixed averages
+
+
+@pytest.mark.parametrize("kind", ["graph_transformer", "transformer"])
+def test_coarse_layers_start_as_identity_and_train(kind: str) -> None:
+    """Weights trained without the coarse layers give the same model when the layers are added."""
+    old, x = _build(_config(identity_init=True)).eval(), _inputs()
+    new = _build(_config(_coarse_layers(kind), identity_init=True)).eval()
+    with torch.no_grad():
+        for name, p in old.named_parameters():  # not at its initial state
+            p.add_(0.01 * torch.randn_like(p))
+    result = new.load_state_dict(old.state_dict(), strict=False)
+    assert not result.unexpected_keys
+    assert result.missing_keys and all(key.startswith("coarse_decoder_processor") for key in result.missing_keys)
+    torch.testing.assert_close(new(x)["data"], old(x)["data"])
+    torch.testing.assert_close(new.encode_latent(x)["z"], old.encode_latent(x)["z"])
+
+    new.train()
+    optimizer = torch.optim.SGD(new.coarse_decoder_processor.parameters(), 0.1)
+    for _ in range(2):  # the first step only moves the zero output layers
+        optimizer.zero_grad()
+        new(x)["data"].square().mean().backward()
+        optimizer.step()
+    grads = [p.grad for p in new.coarse_decoder_processor.parameters()]
+    assert all(g is not None and torch.isfinite(g).all() for g in grads) and sum(g.abs().sum() for g in grads) > 0
+    assert (new.eval()(x)["data"] - old(x)["data"]).abs().max() > 1e-4
+
+
+def test_coarse_layers_extend_the_reach_of_coarse_nodes_only() -> None:
+    plain, deep = _build().eval(), _build(_config(_coarse_layers())).eval()
+    fine_node, corner = 0, N_FINE**2
+    coords, data = plain.latent_coordinates(), _graph()["data"].x
+    limit = 100 + base.NUM_LAYERS * 25 + 20  # coarse -> fine edges, fine layers, decoder edges
+
+    d = base._distance_km(coords[corner : corner + 1], data)[0]
+    reach = {name: float(d[_response(m, corner) > 0].max()) for name, m in (("plain", plain), ("deep", deep))}
+    assert reach["plain"] <= limit < reach["deep"] <= limit + base.NUM_LAYERS * COARSE_EDGE_KM
+    d = base._distance_km(coords[fine_node : fine_node + 1], data)[0]
+    far = d > d[_response(plain, fine_node) > 0].max()
+    assert far.any() and _response(deep, fine_node)[far].max() == 0
+
+
+def test_coarse_layers_keep_samples_apart() -> None:
+    model = _build(_config(_coarse_layers())).eval()
+    x = _inputs(batch=3)
+    out = model(x)["data"]
+    for i in range(3):
+        torch.testing.assert_close(model({"data": x["data"][i : i + 1]})["data"][0], out[i], atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(model.decode_latent(model.encode_latent(x), x)["data"], out)
+
+
+def test_models_pickled_before_the_coarse_layers_still_run() -> None:
+    model, x = _build().eval(), _inputs()
+    expected = model(x)["data"]
+    del model.coarse_decoder_processor, model.coarse_decoder_processor_graph_provider
+    torch.testing.assert_close(model(x)["data"], expected)
+
+
+def test_coarse_layer_errors() -> None:
+    graph = _graph()
+    del graph[("hidden_coarse", "to", "hidden_coarse")]
+    with pytest.raises(ValueError, match="no hidden_coarse -> hidden_coarse edges"):
+        _build(_config(_coarse_layers()), graph)
+    _build(_config(), graph)  # not needed without the coarse layers
+    with pytest.raises(ValueError, match="Coarse decoder processor number of channels"):
+        _build(_config(_coarse_layers(channels=2 * base.CHANNELS)))
 
 
 def test_single_grid_weights_fit_except_for_the_coarse_part() -> None:
