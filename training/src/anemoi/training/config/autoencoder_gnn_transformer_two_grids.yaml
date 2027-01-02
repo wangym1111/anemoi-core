@@ -1,0 +1,135 @@
+# GNN + transformer autoencoder with two latent grids, a fine and a coarse one
+# (AnemoiModelTwoGridAutoEncoder).
+#
+#   encoder: data --GNN--> fine mesh --transformer x 4--> h --+--> z_fine   (broad patterns removed)
+#                                                             +--> average onto the coarse mesh --> z_coarse
+#   decoder: z_fine (broad patterns removed) + z_coarse spread smoothly over the fine mesh
+#            --transformer x 2--> fine mesh --GNN--> data
+#
+# The fine mesh is the one of autoencoder_gnn_transformer_mesh9.yaml (~13.8 km, ~4500 nodes). The
+# coarse mesh has ~55 km spacing (~300 nodes), so it adds only ~7 % to the size of z:
+#   z: (~4500 fine + ~300 coarse nodes) x 64 channels, fine nodes first
+#
+# Largest distance a latent increment reaches in the decoder:
+#   coarse node: 110 km (coarse -> fine) + 2 x 30 km (transformer) + 28 km (decoder edges) = 198 km
+#   fine node:    88 km, plus weak negative lobes from the filter that removes the broad patterns
+# These are limits. Before training the response to one coarse node falls to half at ~45 km and to
+# 5 % at ~90 km (to one fine node: ~20 km and ~70 km).
+# In latent DA with a diagonal B an observation therefore changes a wide, smooth area through the
+# coarse nodes and the detail around it through the fine nodes. How much of each is set by the
+# latent standard deviations, which have to be estimated for each grid separately.
+#
+# To spread further, use resolution 6 (~110 km spacing) for hidden_coarse and double the two
+# cutoffs, the two sigmas and the margin of the coarse mesh.
+#
+# The graph differs from the single-grid ones: use a new graph file.
+#
+# Usage:
+#   anemoi-training train --config-name=autoencoder_gnn_transformer_two_grids
+defaults:
+- autoencoder_gnn_transformer_mesh9
+- _self_
+
+model:
+  model:
+    _target_: anemoi.models.models.AnemoiModelTwoGridAutoEncoder
+    hidden_nodes_name: "hidden" # the fine grid
+
+  coarse_latent:
+    nodes_name: "hidden_coarse"
+    weight_attribute: "gauss_weight" # averaging weights between the two grids
+    filter_fine: True # False: nothing makes the model use the coarse grid
+
+  # No location-specific trainable features: a latent channel then means the same at every node,
+  # and the fine grid cannot hide broad patterns in node-dependent codes.
+  node_trainable_parameters:
+    data: 0
+    hidden: 0
+
+  edge_trainable_parameters:
+    data2hidden: 0
+    hidden2hidden: 0
+    hidden2data: 0
+
+graph:
+  nodes:
+    hidden_coarse:
+      node_builder:
+        _target_: anemoi.graphs.nodes.LimitedAreaTriNodes
+        resolution: 7 # icosahedral refinement level (~55 km spacing)
+        reference_node_name: "data"
+        mask_attr_name: null
+        margin_radius_km: 30 # below the fine -> coarse cutoff, so every coarse node receives fine nodes
+
+  # A list replaces the inherited one, so all five edge sets are given.
+  edges:
+  # Encoder: data -> hidden
+  - source_name: "data"
+    target_name: "hidden"
+    edge_builders:
+    - _target_: anemoi.graphs.edges.CutOffEdges
+      cutoff_factor: 0.6
+      max_num_neighbours: 256 # at most ~33 grid points are in range
+      source_mask_attr_name: null
+      target_mask_attr_name: null
+    attributes: ${graph.attributes.edges}
+  # Both transformers: hidden -> hidden, short range only (not MultiScaleEdges over all
+  # refinement levels, which would link the whole domain in one layer)
+  - source_name: "hidden"
+    target_name: "hidden"
+    edge_builders:
+    - _target_: anemoi.graphs.edges.CutOffEdges
+      cutoff_distance_km: 30.0 # ~2.2 x mesh spacing: 16-17 neighbours + self
+      max_num_neighbours: 32
+      source_mask_attr_name: null
+      target_mask_attr_name: null
+    attributes: ${graph.attributes.edges}
+  # Decoder: hidden -> data, overlapping neighbourhoods with a Gaussian distance taper
+  # (each grid point sees all hidden nodes within ~2 mesh spacings; no mesh seams)
+  - source_name: "hidden"
+    target_name: "data"
+    edge_builders:
+    - _target_: anemoi.graphs.edges.CutOffEdges
+      cutoff_distance_km: 28.0 # ~2 x mesh spacing, ~14 hidden nodes per grid point
+      max_num_neighbours: 32
+      source_mask_attr_name: null
+      target_mask_attr_name: null
+    attributes:
+      edge_length:
+        _target_: anemoi.graphs.edges.attributes.EdgeLength
+        norm: unit-std
+      edge_dirs:
+        _target_: anemoi.graphs.edges.attributes.EdgeDirection
+        norm: unit-std
+      gauss_weight:
+        _target_: anemoi.graphs.edges.attributes.GaussianDistanceWeights
+        sigma: 0.0013 # radians (~8.3 km = 0.6 x mesh spacing)
+        norm: l1 # sums to 1 over each grid point's neighbours
+
+  # Between the two latent grids: fixed Gaussian averages, no trainable parameters
+  - source_name: "hidden"
+    target_name: "hidden_coarse"
+    edge_builders:
+    - _target_: anemoi.graphs.edges.CutOffEdges
+      cutoff_distance_km: 55.0 # ~1 x coarse spacing, ~55 fine nodes per coarse node
+      max_num_neighbours: 128
+      source_mask_attr_name: null
+      target_mask_attr_name: null
+    attributes:
+      gauss_weight:
+        _target_: anemoi.graphs.edges.attributes.GaussianDistanceWeights
+        sigma: 0.00433 # radians (~27.6 km = 0.5 x coarse spacing)
+        norm: l1
+  - source_name: "hidden_coarse"
+    target_name: "hidden"
+    edge_builders:
+    - _target_: anemoi.graphs.edges.CutOffEdges
+      cutoff_distance_km: 110.0 # ~2 x coarse spacing, ~14 coarse nodes per fine node
+      max_num_neighbours: 32
+      source_mask_attr_name: null
+      target_mask_attr_name: null
+    attributes:
+      gauss_weight:
+        _target_: anemoi.graphs.edges.attributes.GaussianDistanceWeights
+        sigma: 0.0052 # radians (~33 km = 0.6 x coarse spacing); sets the width of a coarse increment
+        norm: l1

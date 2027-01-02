@@ -168,7 +168,35 @@ class AnemoiModelLatentProcessorAutoEncoder(AnemoiModelEncProcDec):
     def _encode(self, x: dict[str, Tensor], **kwargs) -> tuple[Tensor, ShardSizes, dict, dict]:
         """Encoder mappers and processor, then ``to_latent``: the returned latent state is z."""
         x_latent, shard_sizes_hidden, x_data_latent_dict, x_skip_dict = super()._encode(x, **kwargs)
-        return self.to_latent(x_latent), shard_sizes_hidden, x_data_latent_dict, x_skip_dict
+        z = self._hidden_to_latent(
+            x_latent,
+            batch_size=kwargs["batch_size"],
+            shard_sizes_hidden=shard_sizes_hidden,
+            model_comm_group=kwargs.get("model_comm_group"),
+        )
+        return z, shard_sizes_hidden, x_data_latent_dict, x_skip_dict
+
+    def _hidden_to_latent(
+        self,
+        x_hidden: Tensor,
+        *,
+        batch_size: int,
+        shard_sizes_hidden: ShardSizes,
+        model_comm_group: Optional[ProcessGroup],
+    ) -> Tensor:
+        """Encoder features on the hidden nodes -> latent state z."""
+        return self.to_latent(x_hidden)
+
+    def _latent_to_hidden(
+        self,
+        z: Tensor,
+        *,
+        batch_size: int,
+        shard_sizes_hidden: ShardSizes,
+        model_comm_group: Optional[ProcessGroup],
+    ) -> Tensor:
+        """Latent state z -> features on the hidden nodes, the input of the decoder-side processor."""
+        return self.from_latent(z)
 
     def _run_decoder_processor(
         self,
@@ -208,7 +236,12 @@ class AnemoiModelLatentProcessorAutoEncoder(AnemoiModelEncProcDec):
             msg = f"Expected a latent state with {self.latent_channels} channels, got {x_latent.shape[-1]}."
             raise ValueError(msg)
         x_latent = self._run_decoder_processor(
-            self.from_latent(x_latent),
+            self._latent_to_hidden(
+                x_latent,
+                batch_size=batch_size,
+                shard_sizes_hidden=shard_sizes_hidden,
+                model_comm_group=model_comm_group,
+            ),
             batch_size=batch_size,
             shard_sizes_hidden=shard_sizes_hidden,
             model_comm_group=model_comm_group,

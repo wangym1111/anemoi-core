@@ -72,6 +72,8 @@ class DefinedModels(str, Enum):
         "anemoi.models.models.latent_processor_autoencoder.AnemoiModelLatentProcessorAutoEncoder"
     )
     ANEMOI_MODEL_LATENT_PROCESSOR_AUTOENCODER_SHORT = "anemoi.models.models.AnemoiModelLatentProcessorAutoEncoder"
+    ANEMOI_MODEL_TWO_GRID_AUTOENCODER = "anemoi.models.models.two_grid_autoencoder.AnemoiModelTwoGridAutoEncoder"
+    ANEMOI_MODEL_TWO_GRID_AUTOENCODER_SHORT = "anemoi.models.models.AnemoiModelTwoGridAutoEncoder"
 
 
 class Model(BaseModel):
@@ -256,6 +258,9 @@ class BaseModelSchema(PydanticBaseModel):
             raise ValueError(msg)
         if "LatentProcessorAutoEncoder" in target and not issubclass(cls, LatentProcessorAutoEncoderSchema):
             msg = f"{target} is validated by LatentProcessorAutoEncoderSchema only."
+            raise ValueError(msg)
+        if "TwoGridAutoEncoder" in target and not issubclass(cls, TwoGridAutoEncoderSchema):
+            msg = f"{target} is validated by TwoGridAutoEncoderSchema only."
             raise ValueError(msg)
         return data
 
@@ -495,8 +500,35 @@ class LatentProcessorAutoEncoderSchema(BaseModelSchema):
         return self
 
 
+class CoarseLatentSchema(BaseModel):
+    """Coarse latent grid of ``AnemoiModelTwoGridAutoEncoder``."""
+
+    nodes_name: str = Field(default="hidden_coarse")
+    "Coarse hidden nodes of the graph; needs hidden -> coarse and coarse -> hidden edges."
+    weight_attribute: str = Field(default="gauss_weight")
+    "Edge attribute with the averaging weights between the two grids (e.g. GaussianDistanceWeights)."
+    filter_fine: bool = Field(default=True)
+    "Remove the broad patterns from the fine latent state, so that the coarse grid has to hold them."
+
+
+class TwoGridAutoEncoderSchema(LatentProcessorAutoEncoderSchema):
+    """``AnemoiModelTwoGridAutoEncoder``: latent state on a fine and a coarse hidden grid."""
+
+    coarse_latent: CoarseLatentSchema
+    "The coarse latent grid."
+
+    @model_validator(mode="after")
+    def check_latent_processor_target(self) -> "TwoGridAutoEncoderSchema":
+        target = getattr(self.model.target_, "value", self.model.target_)
+        if "TwoGridAutoEncoder" not in str(target):
+            msg = "model.coarse_latent is only used by anemoi.models.models.AnemoiModelTwoGridAutoEncoder."
+            raise ValueError(msg)
+        return self
+
+
 ModelSchema = Union[
     GridConvModelSchema,
+    TwoGridAutoEncoderSchema,
     LatentProcessorAutoEncoderSchema,
     BaseModelSchema,
     EnsModelSchema,
